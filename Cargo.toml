@@ -1,0 +1,13 @@
+[package]
+name = "alanos"
+version = "0.0.1-alpha"
+edition = "2024"
+
+[features]
+# 跳过开机绿/蓝动画，直接进用户态
+fast-boot = []
+
+[dependencies]
+
+[profile.release]
+opt-level = 2
