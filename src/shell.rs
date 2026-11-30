@@ -5,6 +5,7 @@ use crate::{console, frame, keyboard, sched};
 pub fn run() -> ! {
     unsafe { core::arch::asm!("sti") };
 
+    console::set_header(console::SHELL_HEADER);
     console::init();
     console::write(b"Welcome to AlanOS v");
     console::write(crate::VERSION.as_bytes());
@@ -52,12 +53,13 @@ fn prompt() {
 fn execute(cmd: &str) {
     match cmd.trim() {
         "" => {}
-        "help" => console::write(b"commands: help ver ticks timer heap clear reboot poweroff\r\n"),
+        "help" => console::write(b"commands: help ver sysinfo ticks timer heap clear reboot poweroff\r\n"),
         "ver" => {
             console::write(b"AlanOS v");
             console::write(crate::VERSION.as_bytes());
             console::write(b"\r\n");
         }
+        "sysinfo" => crate::print_sysinfo(),
         "ticks" => {
             console::write(b"ticks: ");
             num(sched::ticks());

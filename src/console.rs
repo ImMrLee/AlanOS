@@ -10,7 +10,11 @@ const CH: usize = 16 * SCALE;
 const HEADER: usize = 36;
 
 /// 编译时嵌入的版本号，来源是 Cargo.toml
-const HEADER_TEXT: &str = concat!("AlanOS v", env!("CARGO_PKG_VERSION"), "  |  shell");
+pub const SHELL_HEADER: &str = concat!("AlanOS v", env!("CARGO_PKG_VERSION"), "  |  shell");
+pub const USER_HEADER: &str = concat!("AlanOS v", env!("CARGO_PKG_VERSION"), "  |  userland");
+
+/// 当前标题栏文字，`set_header` 可切换
+static mut HEADER_TEXT: &[u8] = SHELL_HEADER.as_bytes();
 
 struct State {
     cx: usize,
@@ -38,6 +42,12 @@ fn st() -> *mut State {
     core::ptr::addr_of_mut!(STATE)
 }
 
+pub fn set_header(text: &'static str) {
+    unsafe {
+        HEADER_TEXT = text.as_bytes();
+    }
+}
+
 pub fn init() {
     let fi = fb_info();
     unsafe {
@@ -60,7 +70,7 @@ pub fn init() {
             (*fi).height,
             8,
             6,
-            HEADER_TEXT.as_bytes(),
+            HEADER_TEXT,
             (*fi).bg,
             (*fi).green,
             1,

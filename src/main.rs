@@ -204,6 +204,7 @@ core::arch::global_asm!(
     .global int80_stub
     int80_stub:
         sub rsp, 0x28
+        mov r9, rdx        # a2 first, rdx gets overwritten below
         mov rcx, rax
         mov rdx, rdi
         mov r8, rsi
@@ -228,6 +229,7 @@ syscall_entry:
         push rcx
         push r11
         sub rsp, 0x20
+        mov r9, rdx        # a2 first, rdx gets overwritten below
         mov rcx, rax
         mov rdx, rdi
         mov r8, rsi
@@ -594,8 +596,9 @@ unsafe fn run(image: EfiHandle, st: *mut EfiSystemTable) -> ! {
         (*ki).pat = wc;
         (*ki).la57 = la57;
 
-        // 能写显存，说明新页表把 framebuffer 也映射对了
-        fill(fb, stride, width, height, (*fi).blue);
+        // 控制台必须在进用户态之前初始化，用户程序的 write 才能直接输出
+        console::set_header(console::USER_HEADER);
+        console::init();
 
         // ---- 9. M5：进入用户态 ----
         let t1 = rdtsc();
@@ -1020,103 +1023,91 @@ pub extern "efiapi" fn exception_handler(vector: u64) -> ! {
 
 // ---------------- 用户态 ----------------
 
+/// 用户地址空间里已映射的范围：1MiB 程序段 + 16KiB 用户栈
+const USER_LIMIT: u64 = 0x0010_4000;
+
+/// 把用户传来的 (ptr, len) 校验后变成切片，越界一律返回 None
+fn user_slice(ptr: u64, len: u64) -> Option<&'static mut [u8]> {
+    if len == 0 || ptr < USER_BASE {
+        return None;
+    }
+    let off = ptr - USER_BASE;
+    if off.checked_add(len)? > USER_LIMIT {
+        return None;
+    }
+    Some(unsafe { core::slice::from_raw_parts_mut(ptr as *mut u8, len as usize) })
+}
+
 #[unsafe(no_mangle)]
-pub extern "efiapi" fn syscall_dispatch(sysno: u64, arg0: u64, arg1: u64) -> u64 {
-    debug_puts("USER: sys=");
-    debug_u64(sysno);
-    debug_puts("\r\n");
-
+pub extern "efiapi" fn syscall_dispatch(sysno: u64, arg0: u64, arg1: u64, arg2: u64) -> u64 {
     match sysno {
-        1 => {
-            let len = arg1 as usize;
-            let fi = fb_info();
-
-            unsafe {
-                if !(*fi).base.is_null() {
-                    fill(
-                        (*fi).base,
-                        (*fi).stride,
-                        (*fi).width,
-                        (*fi).height,
-                        (*fi).bg,
-                    );
-                    fill_rect((*fi).base, (*fi).stride, 0, 0, (*fi).width, 8, (*fi).green);
-                }
-            }
-
-            debug_puts("USER: ");
-            if arg0 >= USER_BASE && arg0 < USER_BASE + 0x0010_0000 && len <= 4096 {
-                let ptr = arg0 as *const u8;
-                for i in 0..len {
-                    debug_byte(unsafe { *ptr.add(i) });
-                }
-
-                unsafe {
-                    if !(*fi).base.is_null() {
-                        let fb = (*fi).base;
-                        let stride = (*fi).stride;
-                        let w = (*fi).width;
-                        let h = (*fi).height;
-                        let fg = (*fi).white;
-                        let bg = (*fi).bg;
-                        let accent = (*fi).green;
-
-                        let msg = core::slice::from_raw_parts(ptr, len);
-                        draw_text(fb, stride, w, h, 48, 64, msg, fg, bg, 4);
-                        draw_text(fb, stride, w, h, 48, 176, b"CPL=3  syscall ok", fg, bg, 2);
-
-                        let ki = kinfo();
-                        let mut y = 260;
-
-                        draw_text(fb, stride, w, h, 48, y, b"ALANOS kernel", accent, bg, 2);
-                        y += 36;
-
-                        let mut x = draw_text(fb, stride, w, h, 48, y, b"free frames: ", fg, bg, 2);
-                        draw_dec(fb, stride, w, h, x, y, (*ki).free_frames as u64, fg, bg, 2);
-                        y += 36;
-
-                        x = draw_text(fb, stride, w, h, 48, y, b"heap base  : ", fg, bg, 2);
-                        draw_hex(fb, stride, w, h, x, y, (*ki).heap_base as u64, fg, bg, 2);
-                        y += 36;
-
-                        x = draw_text(fb, stride, w, h, 48, y, b"heap pages : ", fg, bg, 2);
-                        draw_dec(fb, stride, w, h, x, y, (*ki).heap_pages as u64, fg, bg, 2);
-                        y += 36;
-
-                        x = draw_text(fb, stride, w, h, 48, y, b"screen     : ", fg, bg, 2);
-                        x = draw_dec(fb, stride, w, h, x, y, (*ki).fb_width as u64, fg, bg, 2);
-                        x = draw_text(fb, stride, w, h, x, y, b"x", fg, bg, 2);
-                        draw_dec(fb, stride, w, h, x, y, (*ki).fb_height as u64, fg, bg, 2);
-                        y += 36;
-
-                        x = draw_text(fb, stride, w, h, 48, y, b"pixel fmt  : ", fg, bg, 2);
-                        let fmt_name: &[u8] = match (*ki).pixel_format {
-                            0 => b"RGBX",
-                            1 => b"BGRX",
-                            2 => b"BITMASK",
-                            _ => b"?",
-                        };
-                        draw_text(fb, stride, w, h, x, y, fmt_name, fg, bg, 2);
-                        y += 36;
-
-                        x = draw_text(fb, stride, w, h, 48, y, b"PAT / LA57 : ", fg, bg, 2);
-                        x = draw_dec(fb, stride, w, h, x, y, (*ki).pat as u64, fg, bg, 2);
-                        x = draw_text(fb, stride, w, h, x, y, b" / ", fg, bg, 2);
-                        draw_dec(fb, stride, w, h, x, y, (*ki).la57 as u64, fg, bg, 2);
-                    }
-                }
-            } else {
-                debug_puts("<bad ptr>\r\n");
-            }
-            0
-        }
+        // exit()
         0 => {
             debug_puts("USER: exit\r\n");
             crate::sched::start();
         }
+
+        // write(fd, buf, len) -> 写入字节数
+        1 => {
+            let buf = match user_slice(arg1, arg2) {
+                Some(b) => b,
+                None => {
+                    debug_puts("USER: write bad buffer\r\n");
+                    return u64::MAX;
+                }
+            };
+            match arg0 {
+                1 => console::write(buf),
+                2 => {
+                    console::set_fg(unsafe { (*fb_info()).red });
+                    console::write(buf);
+                    console::reset_fg();
+                }
+                _ => {
+                    debug_puts("USER: write bad fd\r\n");
+                    return u64::MAX;
+                }
+            }
+            arg2
+        }
+
+        // read(fd, buf, len) -> 读到的字节数（至少 1）
+        2 => {
+            if arg0 != 0 {
+                debug_puts("USER: read bad fd\r\n");
+                return u64::MAX;
+            }
+            let buf = match user_slice(arg1, arg2) {
+                Some(b) => b,
+                None => {
+                    debug_puts("USER: read bad buffer\r\n");
+                    return u64::MAX;
+                }
+            };
+            // syscall 入口用 FMASK 清了 IF，这里只能忙等；用 hlt 会一睡不醒
+            let first = loop {
+                if let Some(c) = keyboard::poll() {
+                    break c;
+                }
+                unsafe { core::arch::asm!("pause") }
+            };
+            buf[0] = first;
+            let mut n = 1;
+            while n < buf.len() {
+                match keyboard::poll() {
+                    Some(c) => {
+                        buf[n] = c;
+                        n += 1;
+                    }
+                    None => break,
+                }
+            }
+            n as u64
+        }
+
         _ => {
             debug_puts("USER: unknown syscall\r\n");
-            halt();
+            u64::MAX
         }
     }
 }
@@ -1271,18 +1262,7 @@ pub(crate) fn draw_text(
     x
 }
 
-fn draw_dec(
-    fb: *mut u32,
-    stride: usize,
-    width: usize,
-    height: usize,
-    x: usize,
-    y: usize,
-    mut n: u64,
-    fg: u32,
-    bg: u32,
-    scale: usize,
-) -> usize {
+fn write_dec(mut n: u64) {
     let mut buf = [0u8; 20];
     let mut i = buf.len();
     if n == 0 {
@@ -1295,21 +1275,10 @@ fn draw_dec(
             n /= 10;
         }
     }
-    draw_text(fb, stride, width, height, x, y, &buf[i..], fg, bg, scale)
+    console::write(&buf[i..]);
 }
 
-fn draw_hex(
-    fb: *mut u32,
-    stride: usize,
-    width: usize,
-    height: usize,
-    x: usize,
-    y: usize,
-    n: u64,
-    fg: u32,
-    bg: u32,
-    scale: usize,
-) -> usize {
+fn write_hex(n: u64) {
     let mut buf = [0u8; 18];
     buf[0] = b'0';
     buf[1] = b'x';
@@ -1325,7 +1294,37 @@ fn draw_hex(
             i += 1;
         }
     }
-    draw_text(fb, stride, width, height, x, y, &buf[..i], fg, bg, scale)
+    console::write(&buf[..i]);
+}
+
+/// shell 的 `sysinfo` 命令：把启动时收集的内核信息打到控制台
+pub(crate) fn print_sysinfo() {
+    let k = unsafe { &*kinfo() };
+    console::write(b"AlanOS v");
+    console::write(VERSION.as_bytes());
+    console::write(b"\r\nfree frames: ");
+    write_dec(k.free_frames as u64);
+    console::write(b"\r\nheap base  : ");
+    write_hex(k.heap_base as u64);
+    console::write(b"\r\nheap pages : ");
+    write_dec(k.heap_pages as u64);
+    console::write(b"\r\nscreen     : ");
+    write_dec(k.fb_width as u64);
+    console::write(b"x");
+    write_dec(k.fb_height as u64);
+    console::write(b"\r\npixel fmt  : ");
+    let fmt: &[u8] = match k.pixel_format {
+        0 => b"RGBX",
+        1 => b"BGRX",
+        2 => b"BITMASK",
+        _ => b"?",
+    };
+    console::write(fmt);
+    console::write(b"\r\nPAT / LA57 : ");
+    write_dec(k.pat as u64);
+    console::write(b" / ");
+    write_dec(k.la57 as u64);
+    console::write(b"\r\n");
 }
 
 pub(crate) fn show_stage(msg: &[u8], fg: u32) {

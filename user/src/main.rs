@@ -1,44 +1,48 @@
 #![no_std]
 #![no_main]
 
-use core::arch::asm;
+mod sys;
 
+use sys::{exit, read, write, STDIN, STDOUT};
+
+/// Milestone A 验收程序：读键盘并回显，按 q 退出。
 #[unsafe(no_mangle)]
 #[unsafe(link_section = ".text.entry")]
 pub extern "C" fn _start() -> ! {
-    let msg = b"hello from syscall userland\r\n";
+    write(STDOUT, b"AlanOS userland: read/write syscall test\r\n");
+    write(STDOUT, b"type keys, q to quit\r\n");
 
-    unsafe {
-        // rax = 1: write(rdi = ptr, rsi = len)
-        asm!(
-            "syscall",
-            inout("rax") 1u64 => _,
-            in("rdi") msg.as_ptr() as u64,
-            in("rsi") msg.len() as u64,
-            out("rcx") _,
-            out("rdx") _,
-            out("r8") _,
-            out("r9") _,
-            out("r10") _,
-            out("r11") _,
-        );
-
-        // rax = 0: exit
-        asm!(
-            "syscall",
-            inout("rax") 0u64 => _,
-            out("rcx") _,
-            out("rdx") _,
-            out("r8") _,
-            out("r9") _,
-            out("r10") _,
-            out("r11") _,
-        );
-    }
-
+    let mut buf = [0u8; 16];
     loop {
-        core::hint::spin_loop();
+        let n = read(STDIN, &mut buf);
+        if n == u64::MAX {
+            write(STDOUT, b"read failed\r\n");
+            break;
+        }
+        let n = (n as usize).min(buf.len());
+        if n == 0 {
+            continue;
+        }
+
+        let s = &buf[..n];
+        if s.contains(&b'q') {
+            break;
+        }
+
+        if s == b"\n" {
+            write(STDOUT, b"\r\n");
+            continue;
+        }
+
+        write(STDOUT, b"echo: ");
+        write(STDOUT, s);
+        if s.last() != Some(&b'\n') {
+            write(STDOUT, b"\r\n");
+        }
     }
+
+    write(STDOUT, b"userland: bye\r\n");
+    exit();
 }
 
 #[panic_handler]

@@ -13,8 +13,26 @@ framebuffer 的简易 shell。
 - 物理页帧分配器与内核堆
 - ELF64 加载器与 ring 3 用户程序
 - `int 0x80` 与 `syscall`/`sysret` 系统调用
+- 用户态 `read`/`write`/`exit`，启动时先跑一个键盘回显程序
 - LAPIC 定时器与轮转调度
 - PS/2 键盘、framebuffer 文本控制台、shell 命令
+
+## 系统调用
+
+用户态用 `syscall` 进入内核：`rax` = 编号，`rdi`/`rsi`/`rdx` = 参数，
+返回值在 `rax`，失败返回 `u64::MAX`。
+
+| 编号 | 名称 | 参数 | 说明 |
+|---|---|---|---|
+| 0 | `exit` | — | 退出当前用户程序，回到内核 shell |
+| 1 | `write` | `fd, ptr, len` | `fd=1` 控制台，`fd=2` 红色控制台 |
+| 2 | `read` | `fd, ptr, len` | `fd=0` 键盘，阻塞到至少读到 1 字节 |
+
+用户指针会被校验在 `USER_BASE..USER_BASE+0x104000`（程序段 + 用户栈）内，
+越界直接拒绝，不会让内核崩掉。
+
+开机后先运行内嵌的用户态回显程序（`echo: X`，按 `q` 退出），
+退出后才进入内核 shell。
 
 ## 构建/使用
 日常测试可以在qemu进行
