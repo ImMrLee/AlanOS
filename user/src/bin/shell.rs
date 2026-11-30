@@ -3,9 +3,8 @@
 #![no_std]
 #![no_main]
 
-mod sys;
-
-use sys::{print, print_dec, print_hex, read, sysinfo, SysInfo, STDIN, STDOUT_GREEN};
+use user::sys;
+use user::sys::{print, print_dec, print_hex, read, sysinfo, SysInfo, STDIN, STDOUT_GREEN};
 
 const LINE_MAX: usize = 128;
 
@@ -27,6 +26,16 @@ files:
   touch <path>       create an empty file
   mkdir <path>       create a directory
   rm <path>          remove a file or empty dir
+processes:
+  run <name>         start a program and wait
+  bg <name>          start a program in the background
+  wait <pid>         wait for a child and show its exit code
+  exec <name>        replace this shell with a program
+  ps                 list processes
+  pid                show this shell's pid
+programs:
+  hello              print pid and exit
+  spin               heartbeat every ~1.5s, 5 times
 ";
 
 #[unsafe(no_mangle)]
@@ -133,6 +142,16 @@ fn execute(line: &[u8], info: &SysInfo) {
         b"touch" => cmd_touch(rest),
         b"mkdir" => cmd_mkdir(rest),
         b"rm" => cmd_rm(rest),
+        b"run" => cmd_run(rest),
+        b"bg" => cmd_bg(rest),
+        b"wait" => cmd_wait(rest),
+        b"exec" => cmd_exec(rest),
+        b"ps" => sys::ps(),
+        b"pid" => {
+            print(b"pid: ");
+            print_dec(sys::getpid());
+            print(b"\r\n");
+        }
         other => {
             sys::write(sys::STDERR, b"unknown: ");
             sys::write(sys::STDERR, other);
@@ -265,6 +284,90 @@ fn err(msg: &[u8], arg: &[u8]) {
     print(b"\r\n");
 }
 
+fn cmd_run(name: &[u8]) {
+    let pid = spawn(name);
+    if pid == u64::MAX {
+        return;
+    }
+    print(b"started pid ");
+    print_dec(pid);
+    print(b"\r\n");
+    let code = sys::wait(pid);
+    if code == u64::MAX {
+        err(b"run: wait failed: ", name);
+        return;
+    }
+    print(b"pid ");
+    print_dec(pid);
+    print(b" exited with ");
+    print_dec(code);
+    print(b"\r\n");
+}
+
+fn cmd_bg(name: &[u8]) {
+    let pid = spawn(name);
+    if pid == u64::MAX {
+        return;
+    }
+    print(b"started pid ");
+    print_dec(pid);
+    print(b"\r\n");
+}
+
+fn spawn(name: &[u8]) -> u64 {
+    if name.is_empty() {
+        err(b"need a program name, try: hello spin\r\n", b"");
+        return u64::MAX;
+    }
+    let pid = sys::spawn(name);
+    if pid == u64::MAX {
+        err(b"no such program: ", name);
+    }
+    pid
+}
+
+fn cmd_wait(rest: &[u8]) {
+    let Some(pid) = parse_dec(rest) else {
+        err(b"wait: usage: wait <pid>\r\n", b"");
+        return;
+    };
+    let code = sys::wait(pid);
+    if code == u64::MAX {
+        err(b"wait: not a child: ", rest);
+        return;
+    }
+    print(b"pid ");
+    print_dec(pid);
+    print(b" exited with ");
+    print_dec(code);
+    print(b"\r\n");
+}
+
+fn cmd_exec(name: &[u8]) {
+    if name.is_empty() {
+        err(b"exec: need a program name\r\n", b"");
+        return;
+    }
+    // 成功时不会返回
+    if sys::exec(name) == u64::MAX {
+        err(b"exec: no such program: ", name);
+    }
+}
+
+fn parse_dec(s: &[u8]) -> Option<u64> {
+    if s.is_empty() {
+        return None;
+    }
+    let mut v: u64 = 0;
+    for &c in s {
+        if !c.is_ascii_digit() {
+            return None;
+        }
+        v = v.checked_mul(10)?.checked_add((c - b'0') as u64)?;
+    }
+    Some(v)
+}
+
 fn cmd_sysinfo(info: &SysInfo) {
     print(b"AlanOS v");
     print(version(info));
@@ -330,11 +433,4 @@ fn trim(mut s: &[u8]) -> &[u8] {
         s = rest;
     }
     s
-}
-
-#[panic_handler]
-fn panic(_: &core::panic::PanicInfo) -> ! {
-    loop {
-        core::hint::spin_loop();
-    }
 }

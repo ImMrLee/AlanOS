@@ -16,6 +16,8 @@ idle 线程。
 - ELF64 加载器与 ring 3 用户程序，支持 PIE 的 `R_X86_64_RELATIVE` 重定位
 - `int 0x80` 与 `syscall`/`sysret` 系统调用
 - 用户态 shell（ring 3），内核只负责系统调用、调度和 idle
+- 多进程：每进程独立页表与内核栈，抢占式轮转调度
+- `spawn` / `exec` / `wait` / `exit` / `ps`
 - 内存文件系统 ramfs（固定 inode 表 + 数据池）
 - LAPIC 定时器与轮转调度
 - PS/2 键盘、framebuffer 文本控制台
@@ -38,6 +40,11 @@ idle 线程。
 | 8 | `close` | `fd` | 关闭文件 fd |
 | 9 | `unlink` | `path, len` | 删除文件或空目录 |
 | 10 | `mkdir` | `path, len` | 新建目录 |
+| 11 | `spawn` | `name, len` | 启动内嵌程序，返回新进程 pid |
+| 12 | `exec` | `name, len` | 用内嵌程序替换当前进程映像 |
+| 13 | `wait` | `pid` | 等待子进程，返回退出码 |
+| 14 | `getpid` | — | 返回当前进程 pid |
+| 15 | `ps` | — | 内核打印进程表 |
 
 `open` 的 flags 与常见系统一致：`O_RDONLY=0`、`O_WRONLY=1`、`O_RDWR=2`、
 `O_CREAT=0x40`、`O_TRUNC=0x200`、`O_APPEND=0x400`。
@@ -48,6 +55,34 @@ idle 线程。
 开机后内核直接进入 ring 3 的 shell，所有命令都在用户态执行。
 shell 等键盘时用 `sti; hlt` 睡眠，定时器中断把 CPU 切到 idle 线程，
 所以 `ticks` 会正常走、CPU 也不会空转。
+
+## 进程
+
+- 进程表固定 8 个槽位，pid 0 是内核 idle，pid 1 是 shell
+- 每个进程有独立的 CR3（PML4/PML5 + 私有用户 PDPT/PD/PT）
+- 每个进程有独立的内核栈，syscall 入口和 `TSS.RSP0` 都指向它
+- 用户态 `RFLAGS.IF=1`，100Hz 定时器可以抢占任意进程
+- 上下文切换会同时切换 CR3、内核栈和保存的 `user_rsp`
+- 退出后进程变僵尸，父进程 `wait` 时回收页表、用户页和内核栈
+
+内核内嵌三个用户程序，名字用于 `spawn` / `exec`：
+
+| 名称 | 行为 |
+|---|---|
+| `shell` | 登录 shell |
+| `hello` | 打印 pid，退出码 42 |
+| `spin` | 每约 1.5 秒打印 pid 和 tick，5 轮后退出码 7 |
+
+shell 里的进程命令：
+
+```
+run <name>   前台运行，等待并显示退出码
+bg <name>    后台运行
+wait <pid>   等待子进程
+exec <name>  用新程序替换 shell
+ps           显示进程表
+pid          显示当前 shell 的 pid
+```
 
 ## 文件系统
 
@@ -166,6 +201,7 @@ target/x86_64-unknown-uefi/release/alanos.efi
 ### 或者用脚本编译/启动
 ```bash
 cd <project_dir>
+./scripts/build.sh                # 只构建（先 user 后内核）
 ./scripts/run-qemu.sh            # Arch
 ./scripts/run-qemu_debian.sh     # Debian/Ubuntu
 ./scripts/run-qemu_opensuse.sh   # openSUSE

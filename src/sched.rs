@@ -1,37 +1,82 @@
-//! LAPIC 定时器 + 两个内核线程的轮转调度演示。
+//! LAPIC 定时器 + 进程调度。
 //!
-//! 定时器中断到来时，`timer_stub` 保存 15 个通用寄存器，调用 `schedule`
-//! 切换到另一个线程的栈，然后恢复寄存器并 `iretq` 返回。
+//! 每个进程有：
+//! - 独立的用户地址空间（CR3）
+//! - 独立的内核栈（syscall 入口和 TSS.RSP0 都指向它）
+//! - 一个保存在自己内核栈上的寄存器帧
+//!
+//! 定时器中断到来时，`timer_stub` 把 15 个通用寄存器压栈，调用
+//! `schedule`；`schedule` 换栈、换 CR3，返回下一个进程的栈指针，
+//! 桩代码恢复寄存器后 `iretq` 回到那个进程。
 
 #![allow(unsafe_op_in_unsafe_fn)]
 
 use core::cell::UnsafeCell;
 
 use crate::frame;
+use crate::{
+    EMPTY_SPACE, UserSpace, console, enter_user, free_user_space, load_elf, map_user_stack,
+    new_user_space, set_kernel_stack, switch_cr3, user_rsp_get, user_rsp_set,
+};
 
 const LAPIC_BASE: u64 = 0xFEE0_0000;
 const TIMER_VECTOR: usize = 0x20;
-const STACK_PAGES: usize = 4; // 16 KiB
+pub const MAX_PROCS: usize = 8;
+const KSTACK_PAGES: usize = 4; // 16 KiB
+
+pub const ST_FREE: u8 = 0;
+pub const ST_READY: u8 = 1;
+pub const ST_RUNNING: u8 = 2;
+pub const ST_BLOCKED: u8 = 3;
+pub const ST_ZOMBIE: u8 = 4;
 
 struct SyncCell<T>(UnsafeCell<T>);
 unsafe impl<T> Sync for SyncCell<T> {}
 
 #[derive(Clone, Copy)]
-struct Thread {
-    rsp: u64,
+pub struct Process {
+    pub state: u8,
+    pub pid: u64,
+    pub parent: u64,
+    pub exit_code: u64,
+    pub space: UserSpace,
+    pub kstack: u64,
+    pub kstack_top: u64,
+    pub saved_rsp: u64,
+    pub user_rsp: u64,
+    pub entry: u64,
+    pub user_stack: u64,
 }
 
+const PROC_EMPTY: Process = Process {
+    state: ST_FREE,
+    pid: 0,
+    parent: 0,
+    exit_code: 0,
+    space: EMPTY_SPACE,
+    kstack: 0,
+    kstack_top: 0,
+    saved_rsp: 0,
+    user_rsp: 0,
+    entry: 0,
+    user_stack: 0,
+};
+
 struct Sched {
-    threads: [Thread; 2],
+    procs: [Process; MAX_PROCS],
     current: usize,
+    next_pid: u64,
+    kernel_root: u64,
     ticks: u64,
     lapic_freq: u64,
     tick_hz: u64,
 }
 
 static SCHED: SyncCell<Sched> = SyncCell(UnsafeCell::new(Sched {
-    threads: [Thread { rsp: 0 }, Thread { rsp: 0 }],
+    procs: [PROC_EMPTY; MAX_PROCS],
     current: 0,
+    next_pid: 1,
+    kernel_root: 0,
     ticks: 0,
     lapic_freq: 0,
     tick_hz: 0,
@@ -45,7 +90,8 @@ core::arch::global_asm!(
     r#"
     .section .text
     .global timer_stub
-timer_stub:    push rax
+timer_stub:
+    push rax
     push rbx
     push rcx
     push rdx
@@ -81,11 +127,36 @@ timer_stub:    push rax
     pop rbx
     pop rax
     iretq
+
+    # 直接从内核跳到某个进程保存的寄存器帧（用于 exit / start）
+    .global resume_frame
+resume_frame:
+    mov rsp, rcx
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop r11
+    pop r10
+    pop r9
+    pop r8
+    pop rbp
+    pop rdi
+    pop rsi
+    pop rdx
+    pop rcx
+    pop rbx
+    pop rax
+    iretq
     "#
 );
 
 unsafe extern "C" {
     fn timer_stub();
+}
+
+unsafe extern "efiapi" {
+    fn resume_frame(rsp: u64) -> !;
 }
 
 unsafe fn lapic_write(off: u32, value: u32) {
@@ -172,63 +243,237 @@ pub fn init(pt_phys: u64, idt: *mut crate::IdtEntry) {
     }
 }
 
-fn build_thread(stack: u64, entry: u64) -> Thread {
-    unsafe {
-        core::ptr::write_bytes(stack as *mut u8, 0, STACK_PAGES * 4096);
-        let top = stack + (STACK_PAGES * 4096) as u64;
-        let mut sp = top;
-
-        // iretq 帧：RIP / CS / RFLAGS / RSP / SS
-        sp -= 8;
-        *(sp as *mut u64) = 0x10; // SS
-        sp -= 8;
-        *(sp as *mut u64) = top; // RSP
-        sp -= 8;
-        *(sp as *mut u64) = 0x2; // RFLAGS: IF=0
-        sp -= 8;
-        *(sp as *mut u64) = 0x08; // CS
-        sp -= 8;
-        *(sp as *mut u64) = entry; // RIP
-
-        // 15 个通用寄存器的占位
-        for _ in 0..15 {
-            sp -= 8;
-            *(sp as *mut u64) = 0;
-        }
-
-        Thread { rsp: sp }
-    }
+fn push(sp: &mut u64, value: u64) {
+    *sp -= 8;
+    unsafe { core::ptr::write(*sp as *mut u64, value) };
 }
 
-/// 初始化调度线程：thread 0 是当前正在运行的用户态 shell，
-/// 它的 rsp 要等第一次定时器中断才会被保存；thread 1 是 idle。
-pub fn init_threads() {
-    let s = sched();
-    let idle_stack = match frame::alloc_frames(STACK_PAGES) {
-        Some(a) if a != 0 => a,
-        _ => {
-            crate::debug_puts("sched: no idle stack\r\n");
-            return;
-        }
-    };
+/// 构造“第一次被调度”的寄存器帧。
+/// iretq 需要的字段在栈上，15 个通用寄存器占位在更上面。
+fn build_user_thread(kstack: u64, entry: u64, user_stack: u64) -> u64 {
+    unsafe { core::ptr::write_bytes(kstack as *mut u8, 0, KSTACK_PAGES * 4096) };
+    let top = kstack + (KSTACK_PAGES * 4096) as u64;
+    let mut sp = top;
 
+    push(&mut sp, 0x1b); // SS
+    push(&mut sp, user_stack); // RSP
+    push(&mut sp, 0x202); // RFLAGS: IF=1
+    push(&mut sp, 0x23); // CS
+    push(&mut sp, entry); // RIP
+    for _ in 0..15 {
+        push(&mut sp, 0);
+    }
+    sp
+}
+
+/// 内核线程（idle）的初始帧：同 CPL，只弹 RIP/CS/RFLAGS
+fn build_kernel_thread(kstack: u64, entry: u64) -> u64 {
+    unsafe { core::ptr::write_bytes(kstack as *mut u8, 0, KSTACK_PAGES * 4096) };
+    let top = kstack + (KSTACK_PAGES * 4096) as u64;
+    let mut sp = top;
+
+    push(&mut sp, 0x10); // SS（同 CPL 时 iretq 不会弹，但保留旧布局）
+    push(&mut sp, top); // RSP
+    push(&mut sp, 0x2); // RFLAGS: IF=0，idle_main 自己 sti
+    push(&mut sp, 0x08); // CS
+    push(&mut sp, entry); // RIP
+    for _ in 0..15 {
+        push(&mut sp, 0);
+    }
+    sp
+}
+
+fn alloc_kstack() -> Option<u64> {
+    let base = frame::alloc_frames(KSTACK_PAGES)? as u64;
+    unsafe { core::ptr::write_bytes(base as *mut u8, 0, KSTACK_PAGES * 4096) };
+    Some(base)
+}
+
+/// 创建进程 0（idle）。必须在页帧分配器初始化之后调用。
+pub fn init_processes(kernel_root: u64) {
+    let s = sched();
     unsafe {
-        (*s).threads[0] = Thread { rsp: 0 };
-        (*s).threads[1] = build_thread(idle_stack as u64, idle_main as *const () as u64);
+        (*s).procs = [PROC_EMPTY; MAX_PROCS];
         (*s).current = 0;
+        (*s).next_pid = 1;
+        (*s).kernel_root = kernel_root;
         (*s).ticks = 0;
 
+        let kstack = match alloc_kstack() {
+            Some(k) => k,
+            None => {
+                crate::debug_puts("sched: no idle stack\r\n");
+                crate::halt();
+            }
+        };
+        let kstack_top = kstack + (KSTACK_PAGES * 4096) as u64;
+        (*s).procs[0] = Process {
+            state: ST_RUNNING,
+            pid: 0,
+            parent: 0,
+            exit_code: 0,
+            space: EMPTY_SPACE,
+            kstack,
+            kstack_top,
+            saved_rsp: build_kernel_thread(kstack, idle_main as *const () as u64),
+            user_rsp: 0,
+            entry: idle_main as *const () as u64,
+            user_stack: kstack_top,
+        };
+
         crate::debug_puts("sched: idle stack=");
-        crate::debug_hex(idle_stack as u64);
+        crate::debug_hex(kstack);
         crate::debug_puts("\r\n");
     }
 }
 
-/// 用户程序退出后停在这里；开中断让定时器继续走
-pub fn halt() -> ! {
-    unsafe { core::arch::asm!("sti") };
-    loop {
-        unsafe { core::arch::asm!("hlt") };
+fn find_pid(s: *mut Sched, pid: u64) -> Option<usize> {
+    unsafe {
+        for i in 0..MAX_PROCS {
+            if (*s).procs[i].state != ST_FREE && (*s).procs[i].pid == pid {
+                return Some(i);
+            }
+        }
+    }
+    None
+}
+
+/// 把 CPU 切到进程 `idx`：CR3、TSS.RSP0、syscall 内核栈
+fn activate(s: *mut Sched, idx: usize) {
+    unsafe {
+        let p = &(*s).procs[idx];
+        let root = if p.space.root != 0 {
+            p.space.root
+        } else {
+            (*s).kernel_root
+        };
+        switch_cr3(root);
+        set_kernel_stack(p.kstack_top);
+        user_rsp_set(p.user_rsp);
+    }
+}
+
+/// 启动第一个进程（从内核直接跳到它的用户态帧）
+pub fn start(pid: u64) -> ! {
+    let s = sched();
+    let idx = match find_pid(s, pid) {
+        Some(i) => i,
+        None => {
+            crate::debug_puts("sched: start bad pid\r\n");
+            crate::halt();
+        }
+    };
+    unsafe {
+        // 把原来的 current（启动时是 idle）放回 READY
+        let prev = (*s).current;
+        if prev != idx && (*s).procs[prev].state == ST_RUNNING {
+            (*s).procs[prev].state = ST_READY;
+        }
+        (*s).current = idx;
+        (*s).procs[idx].state = ST_RUNNING;
+        activate(s, idx);
+        resume_frame((*s).procs[idx].saved_rsp);
+    }
+}
+
+/// 创建一个新进程，从内嵌 ELF 开始执行
+pub fn spawn(elf: &'static [u8]) -> Option<u64> {
+    let s = sched();
+    unsafe {
+        let idx = (1..MAX_PROCS).find(|&i| (*s).procs[i].state == ST_FREE)?;
+
+        let space = new_user_space()?;
+        let entry = match load_elf(&space, elf) {
+            Some(e) => e,
+            None => {
+                free_user_space(&space);
+                return None;
+            }
+        };
+        let user_stack = match map_user_stack(&space) {
+            Some(st) => st,
+            None => {
+                free_user_space(&space);
+                return None;
+            }
+        };
+        let kstack = match alloc_kstack() {
+            Some(k) => k,
+            None => {
+                free_user_space(&space);
+                return None;
+            }
+        };
+
+        let pid = (*s).next_pid;
+        (*s).next_pid += 1;
+        let parent_pid = (*s).procs[(*s).current].pid;
+        let kstack_top = kstack + (KSTACK_PAGES * 4096) as u64;
+
+        (*s).procs[idx] = Process {
+            state: ST_READY,
+            pid,
+            parent: parent_pid,
+            exit_code: 0,
+            space,
+            kstack,
+            kstack_top,
+            saved_rsp: build_user_thread(kstack, entry, user_stack),
+            user_rsp: user_stack,
+            entry,
+            user_stack,
+        };
+
+        crate::debug_puts("sched: spawn pid=");
+        crate::debug_u64(pid);
+        crate::debug_puts(" entry=");
+        crate::debug_hex(entry);
+        crate::debug_puts("\r\n");
+        Some(pid)
+    }
+}
+
+fn reap(s: *mut Sched, idx: usize) {
+    unsafe {
+        if idx == 0 || (*s).procs[idx].state == ST_FREE {
+            return;
+        }
+        let p = &mut (*s).procs[idx];
+        free_user_space(&p.space);
+        if p.kstack != 0 {
+            for i in 0..KSTACK_PAGES {
+                frame::free_frame((p.kstack as usize) + i * 4096);
+            }
+        }
+        *p = PROC_EMPTY;
+    }
+}
+
+/// 回收没有存活父进程的僵尸（例如父进程先退出了）
+fn reap_orphans(s: *mut Sched, cur: usize) {
+    unsafe {
+        for i in 1..MAX_PROCS {
+            if i == cur || (*s).procs[i].state != ST_ZOMBIE {
+                continue;
+            }
+            let parent = (*s).procs[i].parent;
+            let alive = find_pid(s, parent).is_some();
+            if !alive {
+                reap(s, i);
+            }
+        }
+    }
+}
+
+fn pick_next(s: *mut Sched, cur: usize) -> usize {
+    unsafe {
+        for k in 1..=MAX_PROCS {
+            let i = (cur + k) % MAX_PROCS;
+            if (*s).procs[i].state == ST_READY {
+                return i;
+            }
+        }
+        cur
     }
 }
 
@@ -239,13 +484,170 @@ pub extern "efiapi" fn schedule(saved_rsp: u64) -> u64 {
         lapic_write(0xB0, 0); // EOI
 
         let cur = (*s).current;
-        (*s).threads[cur].rsp = saved_rsp;
+        (*s).procs[cur].saved_rsp = saved_rsp;
+        (*s).procs[cur].user_rsp = user_rsp_get();
+        if (*s).procs[cur].state == ST_RUNNING {
+            (*s).procs[cur].state = ST_READY;
+        }
 
-        let next = (cur + 1) % 2;
+        reap_orphans(s, cur);
+
+        let next = pick_next(s, cur);
         (*s).current = next;
+        (*s).procs[next].state = ST_RUNNING;
         (*s).ticks = (*s).ticks.wrapping_add(1);
 
-        (*s).threads[next].rsp
+        activate(s, next);
+        (*s).procs[next].saved_rsp
+    }
+}
+
+/// 当前进程退出：标成僵尸、唤醒父进程，然后切到下一个进程
+pub fn exit(code: u64) -> ! {
+    let s = sched();
+    unsafe {
+        let cur = (*s).current;
+        (*s).procs[cur].state = ST_ZOMBIE;
+        (*s).procs[cur].exit_code = code;
+
+        let parent = (*s).procs[cur].parent;
+        if let Some(pi) = find_pid(s, parent) {
+            if (*s).procs[pi].state == ST_BLOCKED {
+                (*s).procs[pi].state = ST_READY;
+            }
+        }
+
+        let next = pick_next(s, cur);
+        (*s).current = next;
+        (*s).procs[next].state = ST_RUNNING;
+        activate(s, next);
+        resume_frame((*s).procs[next].saved_rsp);
+    }
+}
+
+/// 等待子进程退出。子进程还没退出时阻塞当前进程。
+pub fn wait(pid: u64) -> u64 {
+    let s = sched();
+    unsafe {
+        let cur = (*s).current;
+        let mypid = (*s).procs[cur].pid;
+
+        loop {
+            let Some(i) = find_pid(s, pid) else {
+                return u64::MAX;
+            };
+            if (*s).procs[i].parent != mypid {
+                return u64::MAX;
+            }
+            if (*s).procs[i].state == ST_ZOMBIE {
+                let code = (*s).procs[i].exit_code;
+                reap(s, i);
+                return code;
+            }
+
+            // 让出 CPU，等子进程退出时被 exit 唤醒
+            (*s).procs[cur].state = ST_BLOCKED;
+            core::arch::asm!("sti; hlt; cli");
+            (*s).procs[cur].state = ST_RUNNING;
+        }
+    }
+}
+
+/// 用新 ELF 替换当前进程映像。成功不返回，失败返回 u64::MAX。
+pub fn exec(elf: &'static [u8]) -> u64 {
+    let s = sched();
+    unsafe {
+        let cur = (*s).current;
+
+        let space = match new_user_space() {
+            Some(sp) => sp,
+            None => return u64::MAX,
+        };
+        let entry = match load_elf(&space, elf) {
+            Some(e) => e,
+            None => {
+                free_user_space(&space);
+                return u64::MAX;
+            }
+        };
+        let user_stack = match map_user_stack(&space) {
+            Some(st) => st,
+            None => {
+                free_user_space(&space);
+                return u64::MAX;
+            }
+        };
+
+        // 先切到新地址空间，再释放旧空间
+        switch_cr3(space.root);
+        free_user_space(&(*s).procs[cur].space);
+
+        let p = &mut (*s).procs[cur];
+        p.space = space;
+        p.entry = entry;
+        p.user_stack = user_stack;
+        p.user_rsp = user_stack;
+        p.state = ST_RUNNING;
+
+        set_kernel_stack(p.kstack_top);
+        user_rsp_set(user_stack);
+
+        crate::debug_puts("sched: exec entry=");
+        crate::debug_hex(entry);
+        crate::debug_puts("\r\n");
+        enter_user(entry, user_stack);
+    }
+}
+
+pub fn current_pid() -> u64 {
+    let s = sched();
+    unsafe { (*s).procs[(*s).current].pid }
+}
+
+fn put_dec(mut n: u64) {
+    let mut buf = [0u8; 20];
+    let mut i = buf.len();
+    if n == 0 {
+        i -= 1;
+        buf[i] = b'0';
+    } else {
+        while n > 0 {
+            i -= 1;
+            buf[i] = b'0' + (n % 10) as u8;
+            n /= 10;
+        }
+    }
+    console::write(&buf[i..]);
+}
+
+fn state_name(st: u8) -> &'static [u8] {
+    match st {
+        ST_READY => b"ready ",
+        ST_RUNNING => b"run   ",
+        ST_BLOCKED => b"block ",
+        ST_ZOMBIE => b"zombie",
+        _ => b"free  ",
+    }
+}
+
+pub fn ps() {
+    let s = sched();
+    console::write(b"pid ppid state  exit\r\n");
+    unsafe {
+        for i in 0..MAX_PROCS {
+            let p = &(*s).procs[i];
+            if p.state == ST_FREE {
+                continue;
+            }
+            put_dec(p.pid);
+            console::write(b"   ");
+            put_dec(p.parent);
+            console::write(b"    ");
+            console::write(state_name(p.state));
+            console::write(b" ");
+            put_dec(p.exit_code);
+            console::write(b"\r\n");
+        }
     }
 }
 
@@ -280,8 +682,7 @@ pub fn poweroff() -> ! {
 }
 
 extern "C" fn idle_main() -> ! {
-    unsafe { core::arch::asm!("sti") };
     loop {
-        unsafe { core::arch::asm!("hlt") };
+        unsafe { core::arch::asm!("sti; hlt") };
     }
 }

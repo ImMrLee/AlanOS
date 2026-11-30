@@ -1,5 +1,78 @@
 # 更新日志
 
+## 0.0.3-alpha — 2026-11-30
+
+这一版把单进程 shell 扩展成了**多进程系统**：每进程独立地址空间和内核栈，
+可以 `spawn` / `exec` / `wait`，定时器能抢占用户态。
+
+### 新增：进程模型
+
+- 固定 8 个进程槽位，pid 0 是内核 idle，pid 1 是 shell
+- 每个进程有自己的 CR3：复制内核 PML4，再建立私有用户 PDPT/PD/PT
+- 每个进程有自己的 16 KiB 内核栈，syscall 入口和 `TSS.RSP0` 都指向它
+- 上下文切换同时切换 CR3、内核栈、保存的 `user_rsp`
+- 用户态进入时 `RFLAGS.IF=1`，100Hz 定时器可以抢占正在计算的进程
+- 进程退出后变僵尸；父进程 `wait` 时释放用户页、页表和内核栈
+- 没有存活父进程的僵尸会被内核自动回收
+
+### 新增：进程系统调用
+
+| 编号 | 名称 | 说明 |
+|---|---|---|
+| 11 | `spawn` | 从内嵌程序启动新进程 |
+| 12 | `exec` | 用内嵌程序替换当前进程映像 |
+| 13 | `wait` | 等待子进程并取退出码，未退出时阻塞 |
+| 14 | `getpid` | 返回当前 pid |
+| 15 | `ps` | 内核打印进程表 |
+
+`exit` 现在接收退出码。`wait` 阻塞时进程状态为 `blocked`，子进程退出会把父进程
+唤醒，不会忙等。
+
+### 新增：用户程序与 shell 命令
+
+用户态重构为共享库 `user/src/lib.rs` + 多个 bin：
+
+- `shell`：登录 shell
+- `hello`：打印 pid，退出码 42
+- `spin`：每约 1.5 秒打印 pid 和 tick，5 轮后退出码 7
+
+新增 shell 命令：
+
+```text
+run <name>   前台运行并等待
+bg <name>    后台运行
+wait <pid>   等待子进程
+exec <name>  替换当前 shell
+ps           进程表
+pid          当前 pid
+```
+
+### 修复与说明
+
+- 内核 idle 线程的初始 iret 帧保留 5 个槽位（RIP/CS/RFLAGS/RSP/SS），
+  只放 3 个槽位时在 QEMU/KVM 下恢复 idle 会触发 `#GP`（error 0x7004）
+- `tick` / 进程切换的临时调试输出已移除
+- 新增 `scripts/build.sh`，保证先构建用户态再构建内核
+
+### 验证
+
+QEMU 实测：
+
+- `pid` → 1，`ps` → pid 0 idle + pid 1 shell
+- `run hello` → `hello from pid 2`，`exited with 42`
+- `bg spin` 两次 → pid 3、4 的心跳交错输出，`ps` 可见
+- `wait 2` 阻塞到 spin 结束，打印 `exited with 7`
+- `exec hello` → shell 被替换，`hello from pid 1`
+
+### 已知限制
+
+- 还没有 `fork`；新进程只能从内嵌程序启动
+- 文件描述符表仍然是全局的，不是每进程一份
+- 程序从内核内嵌 ELF 启动，还不能从 ramfs 读取可执行文件
+- 控制台输出没有行级锁，多个进程同时打印会交错
+
+---
+
 ## 0.0.2-alpha — 2026-11-30
 
 这一版的核心是**内存文件系统**和**文件命令**，同时修复了用户态 ELF 重定位导致的崩溃。

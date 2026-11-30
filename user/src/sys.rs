@@ -24,6 +24,11 @@ pub const SYS_OPEN: u64 = 7;
 pub const SYS_CLOSE: u64 = 8;
 pub const SYS_UNLINK: u64 = 9;
 pub const SYS_MKDIR: u64 = 10;
+pub const SYS_SPAWN: u64 = 11;
+pub const SYS_EXEC: u64 = 12;
+pub const SYS_WAIT: u64 = 13;
+pub const SYS_GETPID: u64 = 14;
+pub const SYS_PS: u64 = 15;
 
 /// 文件 fd 从 4 开始，0..=3 是控制台和键盘
 pub const FD_FIRST: u64 = 4;
@@ -103,8 +108,8 @@ pub fn read(fd: u64, buf: &mut [u8]) -> u64 {
     unsafe { syscall3(SYS_READ, fd, buf.as_mut_ptr() as u64, buf.len() as u64) }
 }
 
-pub fn exit() -> ! {
-    unsafe { syscall3(SYS_EXIT, 0, 0, 0) };
+pub fn exit(code: u64) -> ! {
+    unsafe { syscall3(SYS_EXIT, code, 0, 0) };
     loop {
         core::hint::spin_loop();
     }
@@ -156,6 +161,32 @@ pub fn unlink(path: &[u8]) -> u64 {
 
 pub fn mkdir(path: &[u8]) -> u64 {
     unsafe { syscall3(SYS_MKDIR, path.as_ptr() as u64, path.len() as u64, 0) }
+}
+
+// ---------------- 进程 ----------------
+
+/// 启动一个内核内嵌的程序，返回新进程 pid
+pub fn spawn(name: &[u8]) -> u64 {
+    unsafe { syscall3(SYS_SPAWN, name.as_ptr() as u64, name.len() as u64, 0) }
+}
+
+/// 用新程序替换当前进程映像；成功不返回，失败返回 u64::MAX
+pub fn exec(name: &[u8]) -> u64 {
+    unsafe { syscall3(SYS_EXEC, name.as_ptr() as u64, name.len() as u64, 0) }
+}
+
+/// 等待子进程退出，返回退出码
+pub fn wait(pid: u64) -> u64 {
+    unsafe { syscall3(SYS_WAIT, pid, 0, 0) }
+}
+
+pub fn getpid() -> u64 {
+    unsafe { syscall3(SYS_GETPID, 0, 0, 0) }
+}
+
+/// 让内核打印进程表
+pub fn ps() {
+    unsafe { syscall3(SYS_PS, 0, 0, 0) };
 }
 
 // ---------------- 输出小工具 ----------------

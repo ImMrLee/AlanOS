@@ -28,18 +28,42 @@ static GLOBAL_ALLOC: heap::KernelAllocator = heap::KernelAllocator;
 /// 系统版本号：唯一来源是 Cargo.toml 的 `version`
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// 编译进内核的用户态 ELF（`cargo build` 前先生成）
-static USER_ELF: &[u8] = include_bytes!("../user/target/x86_64-unknown-none/release/user");
+/// 内核内嵌的用户程序表。`cargo build` 前必须先构建 `user/`。
+struct Program {
+    name: &'static [u8],
+    elf: &'static [u8],
+}
+
+static PROGRAMS: &[Program] = &[
+    Program {
+        name: b"shell",
+        elf: include_bytes!("../user/target/x86_64-unknown-none/release/shell"),
+    },
+    Program {
+        name: b"hello",
+        elf: include_bytes!("../user/target/x86_64-unknown-none/release/hello"),
+    },
+    Program {
+        name: b"spin",
+        elf: include_bytes!("../user/target/x86_64-unknown-none/release/spin"),
+    },
+];
+
+fn program_elf(name: &[u8]) -> Option<&'static [u8]> {
+    PROGRAMS
+        .iter()
+        .find(|p| p.name == name)
+        .map(|p| p.elf)
+}
+
+const SHELL_NAME: &[u8] = b"shell";
 
 /// 用户地址空间基址：PML4[1]，512GiB，紧接在内核恒等映射之后
 const USER_BASE: u64 = 0x0000_0080_0000_0000;
 
 /// 恒等映射覆盖 0..512GiB（512 个 1GiB 的 PD）
 const PD_COUNT: usize = 512;
-const USER_PDPT_PAGE: usize = 2 + PD_COUNT;
-const USER_PD_PAGE: usize = USER_PDPT_PAGE + 1;
-const USER_PT_PAGE: usize = USER_PDPT_PAGE + 2;
-const TOTAL_PAGES: usize = USER_PT_PAGE + 1;
+const TOTAL_PAGES: usize = 2 + PD_COUNT;
 /// 如果固件开着 5 级分页（CR4.LA57=1），需要一个 PML5 包一层
 const PML5_PAGE: usize = TOTAL_PAGES;
 const TOTAL_PAGES_ALL: usize = PML5_PAGE + 1;
@@ -257,6 +281,7 @@ unsafe extern "C" {
     fn int80_stub();
     fn syscall_entry();
     static mut kernel_rsp: u64;
+    static mut user_rsp: u64;
 }
 
 // ---------------- 入口 ----------------
@@ -440,8 +465,6 @@ unsafe fn run(image: EfiHandle, st: *mut EfiSystemTable) -> ! {
         debug_puts("\r\n");
         build_page_tables(pt_phys as *mut u64, fb_base, fb_size, wc);
 
-        build_user_tables(pt_phys as *mut u64);
-
         show_stage(b"S5 tables ok", (*fi).white);
 
         // ---- 5. M2：GDT / IDT / TSS ----
@@ -500,6 +523,7 @@ unsafe fn run(image: EfiHandle, st: *mut EfiSystemTable) -> ! {
         }
         core::arch::asm!("mov cr3, {}", in(reg) cr3);
         debug_puts("stage2: cr3 switched\r\n");
+        init_user_spaces(cr3, la57);
 
         // ---- 8. M2：加载 GDT / IDT / TSS ----
         show_stage(b"S10 gdt load", (*fi).white);
@@ -570,25 +594,6 @@ unsafe fn run(image: EfiHandle, st: *mut EfiSystemTable) -> ! {
 
         // ---- 8.6 ELF 加载 ----
         show_stage(b"S12 elf", (*fi).white);
-        let user_entry = match load_elf(pt_phys, USER_ELF) {
-            Some(e) => e,
-            None => {
-                show_stage(b"FAIL elf", (*fi).red);
-                halt();
-            }
-        };
-        let user_stack_top = match map_user_stack(pt_phys) {
-            Some(s) => s,
-            None => {
-                show_stage(b"FAIL stack", (*fi).red);
-                halt();
-            }
-        };
-        debug_puts("elf: entry=");
-        debug_hex(user_entry);
-        debug_puts(" stack=");
-        debug_hex(user_stack_top);
-        debug_puts("\r\n");
         show_stage(b"S12 elf ok", (*fi).green);
 
         let ki = kinfo();
@@ -608,8 +613,26 @@ unsafe fn run(image: EfiHandle, st: *mut EfiSystemTable) -> ! {
         ramfs::init();
         show_stage(b"S13 ramfs ok", (*fi).green);
 
-        // 线程 0 = 当前用户态 shell，线程 1 = idle
-        sched::init_threads();
+        // 进程 0 = idle，然后创建第一个用户进程（shell）
+        sched::init_processes(cr3);
+        let shell_elf = match program_elf(SHELL_NAME) {
+            Some(e) => e,
+            None => {
+                show_stage(b"FAIL no shell", (*fi).red);
+                halt();
+            }
+        };
+        let shell_pid = match sched::spawn(shell_elf) {
+            Some(pid) => pid,
+            None => {
+                show_stage(b"FAIL spawn", (*fi).red);
+                halt();
+            }
+        };
+        debug_puts("sched: shell pid=");
+        debug_u64(shell_pid);
+        debug_puts("\r\n");
+        show_stage(b"S12 elf ok", (*fi).green);
 
         // ---- 9. M5：进入用户态 ----
         let t1 = rdtsc();
@@ -618,7 +641,7 @@ unsafe fn run(image: EfiHandle, st: *mut EfiSystemTable) -> ! {
         debug_puts("\r\n");
         show_stage(b"S14 ring3", (*fi).green);
         debug_puts("stage2: entering ring 3\r\n");
-        enter_user(user_entry, user_stack_top);
+        sched::start(shell_pid);
     }
 }
 
@@ -673,41 +696,133 @@ fn build_page_tables(pt: *mut u64, fb_base: u64, fb_size: usize, wc: bool) {
 
 // ---------------- 用户地址空间 ----------------
 
-fn build_user_tables(pt: *mut u64) {
+/// 一个进程的页表。内核恒等映射部分与主内核表共享，
+/// 用户部分（PML4[1]）是每个进程私有的。
+#[derive(Clone, Copy)]
+pub(crate) struct UserSpace {
+    pub root: u64, // CR3：4 级时是 PML4，5 级时是 PML5
+    pub pml4: u64,
+    pub pml5: u64, // 4 级时为 0
+    pub pdpt: u64,
+    pub pd: u64,
+    pub pt: u64,
+}
+
+pub(crate) const EMPTY_SPACE: UserSpace = UserSpace {
+    root: 0,
+    pml4: 0,
+    pml5: 0,
+    pdpt: 0,
+    pd: 0,
+    pt: 0,
+};
+
+static mut KERNEL_ROOT: u64 = 0;
+static mut KERNEL_PML4: u64 = 0;
+static mut LA57: bool = false;
+
+/// 记住启动时建立的内核页表，后面每个进程都复制它的内核部分
+pub(crate) fn init_user_spaces(cr3: u64, la57: bool) {
     unsafe {
-        let pml4 = pt;
-        let user_pdpt = pt.add(USER_PDPT_PAGE * 512);
-        let user_pd = pt.add(USER_PD_PAGE * 512);
-        let user_pt = pt.add(USER_PT_PAGE * 512);
-
-        // PML4[1] -> 用户 PDPT（512GiB 起，避开内核恒等映射）
-        *pml4.add(1) = user_pdpt as u64 | 0x7;
-        *user_pdpt = user_pd as u64 | 0x7;
-        *user_pd = user_pt as u64 | 0x7;
-
-        core::ptr::write_bytes(user_pt as *mut u8, 0, 4096);
+        KERNEL_ROOT = cr3;
+        KERNEL_PML4 = if la57 {
+            let pml5 = cr3 as *const u64;
+            core::ptr::read_volatile(pml5) & !0xFFF
+        } else {
+            cr3
+        };
+        LA57 = la57;
     }
 }
 
-fn user_pte(pt_phys: u64, va: u64) -> u64 {
-    let pt = (pt_phys + (USER_PT_PAGE * 4096) as u64) as *mut u64;
-    let idx = ((va - USER_BASE) / 4096) as usize;
-    unsafe { *pt.add(idx) }
+fn alloc_zeroed_page() -> Option<u64> {
+    let pa = frame::alloc_frame()? as u64;
+    unsafe { core::ptr::write_bytes(pa as *mut u8, 0, 4096) };
+    Some(pa)
 }
 
-fn map_user_page(pt_phys: u64, va: u64, pa: u64) {
-    let pt = (pt_phys + (USER_PT_PAGE * 4096) as u64) as *mut u64;
-    let idx = ((va - USER_BASE) / 4096) as usize;
-    unsafe { *pt.add(idx) = (pa & !0xFFF) | 0x7 }; // P | W | U
+/// 新建一个进程地址空间：复制内核 PML4，再建立私有的用户 PDPT/PD/PT
+pub(crate) fn new_user_space() -> Option<UserSpace> {
+    unsafe {
+        let pml4 = alloc_zeroed_page()?;
+        let pdpt = alloc_zeroed_page()?;
+        let pd = alloc_zeroed_page()?;
+        let pt = alloc_zeroed_page()?;
+
+        // 内核恒等映射、堆、framebuffer 都在 PML4[0]，直接复制整张主表
+        core::ptr::copy_nonoverlapping(
+            KERNEL_PML4 as *const u8,
+            pml4 as *mut u8,
+            4096,
+        );
+
+        // PML4[1] -> 本进程用户 PDPT（512GiB 起）
+        *(pml4 as *mut u64).add(1) = pdpt | 0x7;
+        *(pdpt as *mut u64) = pd | 0x7;
+        *(pd as *mut u64) = pt | 0x7;
+
+        let mut space = UserSpace {
+            root: pml4,
+            pml4,
+            pml5: 0,
+            pdpt,
+            pd,
+            pt,
+        };
+
+        if LA57 {
+            let pml5 = alloc_zeroed_page()?;
+            *(pml5 as *mut u64) = pml4 | 0x3;
+            space.root = pml5;
+            space.pml5 = pml5;
+        }
+
+        Some(space)
+    }
 }
 
-fn get_or_alloc_page(pt_phys: u64, va: u64) -> Option<(u64, bool)> {
-    let pte = user_pte(pt_phys, va);
+/// 释放一个地址空间。调用前必须已经切走 CR3。
+pub(crate) fn free_user_space(space: &UserSpace) {
+    if space.pt == 0 {
+        return;
+    }
+    unsafe {
+        let pt = space.pt as *const u64;
+        for i in 0..512 {
+            let e = core::ptr::read_volatile(pt.add(i));
+            if e & 1 != 0 {
+                frame::free_frame((e & !0xFFF) as usize);
+            }
+        }
+        frame::free_frame(space.pt as usize);
+        frame::free_frame(space.pd as usize);
+        frame::free_frame(space.pdpt as usize);
+        frame::free_frame(space.pml4 as usize);
+        if space.pml5 != 0 {
+            frame::free_frame(space.pml5 as usize);
+        }
+    }
+}
+
+fn user_pte(space: &UserSpace, va: u64) -> u64 {
+    let pt = space.pt as *const u64;
+    let idx = ((va - USER_BASE) / 4096) as usize;
+    unsafe { core::ptr::read_volatile(pt.add(idx)) }
+}
+
+fn map_user_page(space: &UserSpace, va: u64, pa: u64) {
+    let pt = space.pt as *mut u64;
+    let idx = ((va - USER_BASE) / 4096) as usize;
+    unsafe { core::ptr::write_volatile(pt.add(idx), (pa & !0xFFF) | 0x7) }; // P | W | U
+}
+
+fn get_or_alloc_page(space: &UserSpace, va: u64) -> Option<(u64, bool)> {
+    let pte = user_pte(space, va);
     if pte & 1 != 0 {
         Some((pte & !0xFFF, false))
     } else {
         let frame = frame::alloc_frame()?;
-        map_user_page(pt_phys, va, frame as u64);
+        map_user_page(space, va, frame as u64);
         Some((frame as u64, true))
     }
 }
@@ -744,7 +859,7 @@ struct Elf64Phdr {
 
 /// 把 ELF64 的 PT_LOAD 段加载到用户地址空间。
 /// 多个段可能共享同一个虚拟页，所以页已经存在时直接复用，不能重新清零。
-fn load_elf(pt_phys: u64, bytes: &[u8]) -> Option<u64> {
+fn load_elf(space: &UserSpace, bytes: &[u8]) -> Option<u64> {
     unsafe {
         if bytes.len() < core::mem::size_of::<Elf64Ehdr>() {
             return None;
@@ -784,7 +899,7 @@ fn load_elf(pt_phys: u64, bytes: &[u8]) -> Option<u64> {
 
             let mut va = pstart;
             while va < pend {
-                let (pa, is_new) = get_or_alloc_page(pt_phys, va)?;
+                let (pa, is_new) = get_or_alloc_page(space, va)?;
                 let page = pa as *mut u8;
                 if is_new {
                     core::ptr::write_bytes(page, 0, 4096);
@@ -805,7 +920,7 @@ fn load_elf(pt_phys: u64, bytes: &[u8]) -> Option<u64> {
         // ---- 应用动态重定位 ----
         // 用户程序是 PIE（ET_DYN），但链接地址固定在 USER_BASE，
         // 内核又按链接地址加载，所以 R_X86_64_RELATIVE 只需要写入 addend。
-        apply_user_relocations(pt_phys, bytes, hdr)?;
+        apply_user_relocations(space, bytes, hdr)?;
 
         Some(hdr.e_entry)
     }
@@ -845,7 +960,7 @@ fn user_va_to_file(hdr: &Elf64Ehdr, bytes: &[u8], va: u64) -> Option<usize> {
 }
 
 fn apply_user_relocations(
-    pt_phys: u64,
+    space: &UserSpace,
     bytes: &[u8],
     hdr: &Elf64Ehdr,
 ) -> Option<()> {
@@ -907,7 +1022,7 @@ fn apply_user_relocations(
             match (r.r_info & 0xFFFF_FFFF) as u32 {
                 8 => {
                     // R_X86_64_RELATIVE：加载地址 == 链接地址，所以值就是 addend
-                    let (pa, _) = get_or_alloc_page(pt_phys, r.r_offset & !0xFFF)?;
+                    let (pa, _) = get_or_alloc_page(space, r.r_offset & !0xFFF)?;
                     let dst = (pa + (r.r_offset & 0xFFF)) as *mut u64;
                     dst.write_unaligned(r.r_addend as u64);
                 }
@@ -926,11 +1041,11 @@ fn apply_user_relocations(
     }
 }
 
-fn map_user_stack(pt_phys: u64) -> Option<u64> {
+fn map_user_stack(space: &UserSpace) -> Option<u64> {
     let base = USER_BASE + 0x0010_0000;
     for i in 0..4u64 {
         let va = base + i * 4096;
-        let (pa, is_new) = get_or_alloc_page(pt_phys, va)?;
+        let (pa, is_new) = get_or_alloc_page(space, va)?;
         if is_new {
             unsafe { core::ptr::write_bytes(pa as *mut u8, 0, 4096) };
         }
@@ -1011,6 +1126,28 @@ pub(crate) fn set_idt_entry(idt: *mut IdtEntry, vector: usize, handler: u64, ist
 
 fn kstack_top() -> u64 {
     addr_of!(KSTACK) as u64 + 16384
+}
+
+/// 切换地址空间（不做 TLB 优化，切 CR3 即刷新）
+pub(crate) fn switch_cr3(root: u64) {
+    unsafe { core::arch::asm!("mov cr3, {}", in(reg) root) };
+}
+
+/// 更新 syscall 入口和 TSS.RSP0 使用的内核栈顶
+pub(crate) fn set_kernel_stack(top: u64) {
+    unsafe {
+        core::ptr::write(addr_of_mut!(kernel_rsp), top);
+        let tss = addr_of_mut!(TSS) as *mut u8;
+        (tss.add(4) as *mut u64).write_unaligned(top);
+    }
+}
+
+pub(crate) fn user_rsp_get() -> u64 {
+    unsafe { core::ptr::read(addr_of!(user_rsp)) }
+}
+
+pub(crate) fn user_rsp_set(v: u64) {
+    unsafe { core::ptr::write(addr_of_mut!(user_rsp), v) }
 }
 
 fn enable_syscall(kstack: u64) {
@@ -1146,7 +1283,6 @@ pub extern "efiapi" fn exception_handler(vector: u64, err: u64, rip: u64, rsp: u
     debug_puts(" rsp=");
     debug_hex(rsp);
     debug_puts("\r\n");
-
     let fi = fb_info();
     unsafe {
         if !(*fi).base.is_null() {
@@ -1234,10 +1370,10 @@ fn user_path(ptr: u64, len: u64) -> Option<&'static [u8]> {
 #[unsafe(no_mangle)]
 pub extern "efiapi" fn syscall_dispatch(sysno: u64, arg0: u64, arg1: u64, arg2: u64) -> u64 {
     match sysno {
-        // exit()
+        // exit(code)
         0 => {
             debug_puts("USER: exit\r\n");
-            crate::sched::halt();
+            crate::sched::exit(arg0);
         }
 
         // write(fd, buf, len) -> 写入字节数
@@ -1399,6 +1535,47 @@ pub extern "efiapi" fn syscall_dispatch(sysno: u64, arg0: u64, arg1: u64, arg2: 
             }
         }
 
+        // spawn(name, len) -> pid，失败 u64::MAX
+        11 => {
+            let name = match user_path(arg0, arg1) {
+                Some(p) => p,
+                None => return u64::MAX,
+            };
+            let elf = match program_elf(name) {
+                Some(e) => e,
+                None => return u64::MAX,
+            };
+            match sched::spawn(elf) {
+                Some(pid) => pid,
+                None => u64::MAX,
+            }
+        }
+
+        // exec(name, len)：成功不返回，失败 u64::MAX
+        12 => {
+            let name = match user_path(arg0, arg1) {
+                Some(p) => p,
+                None => return u64::MAX,
+            };
+            let elf = match program_elf(name) {
+                Some(e) => e,
+                None => return u64::MAX,
+            };
+            sched::exec(elf)
+        }
+
+        // wait(pid) -> 退出码，失败 u64::MAX
+        13 => sched::wait(arg0),
+
+        // getpid() -> pid
+        14 => sched::current_pid(),
+
+        // ps()：内核直接把进程表打印到控制台
+        15 => {
+            sched::ps();
+            0
+        }
+
         _ => {
             debug_puts("USER: unknown syscall\r\n");
             u64::MAX
@@ -1417,7 +1594,7 @@ fn enter_user(entry: u64, stack_top: u64) -> ! {
             "iretq",
             in("rax") 0x1b_u64,   // user SS
             in("rcx") stack_top,  // user RSP
-            in("rdx") 0x2_u64,    // RFLAGS: IF=0
+            in("rdx") 0x202_u64,  // RFLAGS: IF=1，用户态可以被定时器抢占
             in("r8") 0x23_u64,    // user CS
             in("r9") entry,       // user RIP
             options(noreturn),
