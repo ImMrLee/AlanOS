@@ -7,6 +7,8 @@ AlanOS 是一个用 Rust 从零编写的 x86_64 业余操作系统。
 进入 ring 3，并在用户态运行 shell；内核只保留系统调用、抢占式调度和
 idle 线程。
 
+版本历史见 [CHANGELOG.md](CHANGELOG.md)。
+
 ## 已实现
 
 - UEFI 直接引导，4/5 级分页，内核恒等映射 + 独立用户地址空间
