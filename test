@@ -1,0 +1,61 @@
+AlanOS 构建依赖清单
+1. 只编译（必需）
+依赖	作用	版本要求
+rustup + stable 工具链	rustc / cargo	Rust ≥ 1.85（项目用 edition 2024）
+target x86_64-unknown-uefi	编译内核 .efi	随工具链
+target x86_64-unknown-none	编译用户态 ELF	随工具链
+不需要系统 C 链接器：链接用的是 rustc 自带的 rust-lld，也不用 clang/gcc。
+rust-toolchain.toml 已经写成：
+[toolchain]
+channel = "stable"
+targets = ["x86_64-unknown-uefi", "x86_64-unknown-none"]
+用 rustup 的 cargo 时，首次构建会自动补齐这两个 target。
+2. 在 QEMU 里运行（必需）
+包	作用
+qemu-system-x86	qemu-system-x86_64 模拟器
+qemu-ui-gtk	GTK 显示窗口
+edk2-ovmf	虚拟 UEFI 固件（/usr/share/edk2/x64/OVMF.4m.fd）
+KVM（/dev/kvm + kvm_intel/kvm_amd）	硬件加速；没有也能用 TCG，但很慢
+qemu-system-x86 本身会依赖 edk2-ovmf，显式列出只是更清楚。
+3. 写 U 盘（可选）
+包	作用
+mtools	mcopy 直接往 FAT 分区写文件
+dosfstools	mkfs.fat 格式化
+parted	建 GPT + ESP 分区
+efibootmgr	添加/删除固件启动项（可选）
+4. 调试与验证（可选）
+包	作用
+gdb	-s -S 调试内核
+binutils	objdump、readelf
+llvm	llvm-objdump
+tesseract + imagemagick	截图后 OCR 验证屏幕文字
+5. 其他
+包	作用
+git	版本管理
+bash	run-qemu.sh 用 bash
+Arch / CachyOS 一键安装
+sudo pacman -S --needed \
+  qemu-system-x86 qemu-ui-gtk edk2-ovmf \
+  mtools dosfstools parted efibootmgr \
+  gdb binutils llvm tesseract imagemagick \
+  git
+Rust 工具链
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- \
+  -y --profile minimal --default-toolchain stable
+
+fish_add_path ~/.cargo/bin        # 你用的是 fish
+rustup target add x86_64-unknown-uefi x86_64-unknown-none
+验证清单
+rustc --version
+rustup target list --installed     # 应有两个目标
+qemu-system-x86_64 --version
+ls /usr/share/edk2/x64/OVMF.4m.fd
+ls -l /dev/kvm
+五条都正常就可以：
+cd ~/文档/GitHub/AlanOS
+./scripts/run-qemu.sh
+最小依赖总结
+如果只关心“能不能编译出 .efi”：
+1. rustup + stable
+2. 两个 target
+其余都是运行、写盘和调试用的。
