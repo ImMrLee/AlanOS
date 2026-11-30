@@ -10,7 +10,6 @@ mod heap;
 mod sched;
 mod console;
 mod keyboard;
-mod shell;
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
@@ -597,8 +596,10 @@ unsafe fn run(image: EfiHandle, st: *mut EfiSystemTable) -> ! {
         (*ki).la57 = la57;
 
         // 控制台必须在进用户态之前初始化，用户程序的 write 才能直接输出
-        console::set_header(console::USER_HEADER);
         console::init();
+
+        // 线程 0 = 当前用户态 shell，线程 1 = idle
+        sched::init_threads();
 
         // ---- 9. M5：进入用户态 ----
         let t1 = rdtsc();
@@ -1026,6 +1027,46 @@ pub extern "efiapi" fn exception_handler(vector: u64) -> ! {
 /// 用户地址空间里已映射的范围：1MiB 程序段 + 16KiB 用户栈
 const USER_LIMIT: u64 = 0x0010_4000;
 
+/// 传给用户态的启动/运行信息，布局必须和 `user/src/sys.rs` 完全一致
+#[repr(C)]
+pub(crate) struct SysInfo {
+    version: [u8; 16],
+    free_frames: u64,
+    heap_base: u64,
+    heap_pages: u64,
+    fb_width: u64,
+    fb_height: u64,
+    pixel_format: u64,
+    pat: u64,
+    la57: u64,
+    lapic_hz: u64,
+    tick_hz: u64,
+    ticks: u64,
+}
+
+fn sysinfo_fill() -> SysInfo {
+    let k = unsafe { &*kinfo() };
+    let mut version = [0u8; 16];
+    let v = VERSION.as_bytes();
+    let n = v.len().min(version.len());
+    version[..n].copy_from_slice(&v[..n]);
+
+    SysInfo {
+        version,
+        free_frames: frame::free_count() as u64,
+        heap_base: k.heap_base as u64,
+        heap_pages: k.heap_pages as u64,
+        fb_width: k.fb_width as u64,
+        fb_height: k.fb_height as u64,
+        pixel_format: k.pixel_format as u64,
+        pat: k.pat as u64,
+        la57: k.la57 as u64,
+        lapic_hz: sched::lapic_freq(),
+        tick_hz: sched::tick_hz(),
+        ticks: sched::ticks(),
+    }
+}
+
 /// 把用户传来的 (ptr, len) 校验后变成切片，越界一律返回 None
 fn user_slice(ptr: u64, len: u64) -> Option<&'static mut [u8]> {
     if len == 0 || ptr < USER_BASE {
@@ -1044,7 +1085,7 @@ pub extern "efiapi" fn syscall_dispatch(sysno: u64, arg0: u64, arg1: u64, arg2: 
         // exit()
         0 => {
             debug_puts("USER: exit\r\n");
-            crate::sched::start();
+            crate::sched::halt();
         }
 
         // write(fd, buf, len) -> 写入字节数
@@ -1060,6 +1101,11 @@ pub extern "efiapi" fn syscall_dispatch(sysno: u64, arg0: u64, arg1: u64, arg2: 
                 1 => console::write(buf),
                 2 => {
                     console::set_fg(unsafe { (*fb_info()).red });
+                    console::write(buf);
+                    console::reset_fg();
+                }
+                3 => {
+                    console::set_fg(unsafe { (*fb_info()).green });
                     console::write(buf);
                     console::reset_fg();
                 }
@@ -1084,12 +1130,13 @@ pub extern "efiapi" fn syscall_dispatch(sysno: u64, arg0: u64, arg1: u64, arg2: 
                     return u64::MAX;
                 }
             };
-            // syscall 入口用 FMASK 清了 IF，这里只能忙等；用 hlt 会一睡不醒
+            // syscall 入口用 FMASK 清了 IF，这里只能自己开中断再睡：
+            // 定时器会把 CPU 切到 idle，下一个 tick 再切回来，顺便让 ticks 走起来
             let first = loop {
                 if let Some(c) = keyboard::poll() {
                     break c;
                 }
-                unsafe { core::arch::asm!("pause") }
+                unsafe { core::arch::asm!("sti; hlt; cli") }
             };
             buf[0] = first;
             let mut n = 1;
@@ -1103,6 +1150,39 @@ pub extern "efiapi" fn syscall_dispatch(sysno: u64, arg0: u64, arg1: u64, arg2: 
                 }
             }
             n as u64
+        }
+
+        // clear()
+        3 => {
+            console::init();
+            0
+        }
+
+        // reboot()，不返回
+        4 => sched::reboot(),
+
+        // poweroff()，不返回
+        5 => sched::poweroff(),
+
+        // sysinfo(buf, len) -> 0 成功，u64::MAX 失败
+        6 => {
+            let buf = match user_slice(arg0, arg1) {
+                Some(b) => b,
+                None => {
+                    debug_puts("USER: sysinfo bad buffer\r\n");
+                    return u64::MAX;
+                }
+            };
+            let size = core::mem::size_of::<SysInfo>();
+            if buf.len() < size {
+                return u64::MAX;
+            }
+            let info = sysinfo_fill();
+            let bytes = unsafe {
+                core::slice::from_raw_parts(&info as *const SysInfo as *const u8, size)
+            };
+            buf[..size].copy_from_slice(bytes);
+            0
         }
 
         _ => {
@@ -1260,71 +1340,6 @@ pub(crate) fn draw_text(
         }
     }
     x
-}
-
-fn write_dec(mut n: u64) {
-    let mut buf = [0u8; 20];
-    let mut i = buf.len();
-    if n == 0 {
-        i -= 1;
-        buf[i] = b'0';
-    } else {
-        while n > 0 {
-            i -= 1;
-            buf[i] = b'0' + (n % 10) as u8;
-            n /= 10;
-        }
-    }
-    console::write(&buf[i..]);
-}
-
-fn write_hex(n: u64) {
-    let mut buf = [0u8; 18];
-    buf[0] = b'0';
-    buf[1] = b'x';
-    let mut i = 2;
-    let mut started = false;
-    for shift in (0..16).rev() {
-        let d = ((n >> (shift * 4)) & 0xF) as u8;
-        if d != 0 {
-            started = true;
-        }
-        if started || shift == 0 {
-            buf[i] = if d < 10 { b'0' + d } else { b'a' + d - 10 };
-            i += 1;
-        }
-    }
-    console::write(&buf[..i]);
-}
-
-/// shell 的 `sysinfo` 命令：把启动时收集的内核信息打到控制台
-pub(crate) fn print_sysinfo() {
-    let k = unsafe { &*kinfo() };
-    console::write(b"AlanOS v");
-    console::write(VERSION.as_bytes());
-    console::write(b"\r\nfree frames: ");
-    write_dec(k.free_frames as u64);
-    console::write(b"\r\nheap base  : ");
-    write_hex(k.heap_base as u64);
-    console::write(b"\r\nheap pages : ");
-    write_dec(k.heap_pages as u64);
-    console::write(b"\r\nscreen     : ");
-    write_dec(k.fb_width as u64);
-    console::write(b"x");
-    write_dec(k.fb_height as u64);
-    console::write(b"\r\npixel fmt  : ");
-    let fmt: &[u8] = match k.pixel_format {
-        0 => b"RGBX",
-        1 => b"BGRX",
-        2 => b"BITMASK",
-        _ => b"?",
-    };
-    console::write(fmt);
-    console::write(b"\r\nPAT / LA57 : ");
-    write_dec(k.pat as u64);
-    console::write(b" / ");
-    write_dec(k.la57 as u64);
-    console::write(b"\r\n");
 }
 
 pub(crate) fn show_stage(msg: &[u8], fg: u32) {

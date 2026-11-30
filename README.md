@@ -4,8 +4,8 @@ AlanOS 是一个用 Rust 从零编写的 x86_64 业余操作系统。
 
 它不依赖 GRUB 或其他引导器，而是直接作为一个 UEFI 应用被固件加载。
 启动后，AlanOS 建立自己的页表、退出 Boot Services、加载 ELF 用户程序、
-进入 ring 3，并提供少量系统调用、一个抢占式调度器，以及一个基于
-framebuffer 的简易 shell。
+进入 ring 3，并在用户态运行 shell；内核只保留系统调用、抢占式调度和
+idle 线程。
 
 ## 已实现
 
@@ -13,9 +13,9 @@ framebuffer 的简易 shell。
 - 物理页帧分配器与内核堆
 - ELF64 加载器与 ring 3 用户程序
 - `int 0x80` 与 `syscall`/`sysret` 系统调用
-- 用户态 `read`/`write`/`exit`，启动时先跑一个键盘回显程序
+- 用户态 shell（ring 3），内核只负责系统调用、调度和 idle
 - LAPIC 定时器与轮转调度
-- PS/2 键盘、framebuffer 文本控制台、shell 命令
+- PS/2 键盘、framebuffer 文本控制台
 
 ## 系统调用
 
@@ -24,15 +24,20 @@ framebuffer 的简易 shell。
 
 | 编号 | 名称 | 参数 | 说明 |
 |---|---|---|---|
-| 0 | `exit` | — | 退出当前用户程序，回到内核 shell |
-| 1 | `write` | `fd, ptr, len` | `fd=1` 控制台，`fd=2` 红色控制台 |
+| 0 | `exit` | — | 退出用户程序，CPU 进入 idle |
+| 1 | `write` | `fd, ptr, len` | `fd=1` 控制台，`2` 红色，`3` 绿色 |
 | 2 | `read` | `fd, ptr, len` | `fd=0` 键盘，阻塞到至少读到 1 字节 |
+| 3 | `clear` | — | 清屏并重画标题栏 |
+| 4 | `reboot` | — | 复位 |
+| 5 | `poweroff` | — | 关机 |
+| 6 | `sysinfo` | `buf, len` | 填充 `SysInfo` 结构体（版本、内存、屏幕、定时器、ticks） |
 
 用户指针会被校验在 `USER_BASE..USER_BASE+0x104000`（程序段 + 用户栈）内，
 越界直接拒绝，不会让内核崩掉。
 
-开机后先运行内嵌的用户态回显程序（`echo: X`，按 `q` 退出），
-退出后才进入内核 shell。
+开机后内核直接进入 ring 3 的 shell，所有命令都在用户态执行。
+shell 等键盘时用 `sti; hlt` 睡眠，定时器中断把 CPU 切到 idle 线程，
+所以 `ticks` 会正常走、CPU 也不会空转。
 
 ## 构建/使用
 日常测试可以在qemu进行

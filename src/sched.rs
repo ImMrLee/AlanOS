@@ -45,8 +45,7 @@ core::arch::global_asm!(
     r#"
     .section .text
     .global timer_stub
-timer_stub:
-    push rax
+timer_stub:    push rax
     push rbx
     push rcx
     push rdx
@@ -82,30 +81,11 @@ timer_stub:
     pop rbx
     pop rax
     iretq
-
-    .global start_thread
-start_thread:
-    mov rsp, [rip + next_sp]
-    mov rax, [rip + next_ip]
-    push rax
-    ret
-
-    .section .bss
-    .align 8
-    .global next_sp
-next_sp:
-    .quad 0
-    .global next_ip
-next_ip:
-    .quad 0
     "#
 );
 
 unsafe extern "C" {
     fn timer_stub();
-    fn start_thread() -> !;
-    static mut next_sp: u64;
-    static mut next_ip: u64;
 }
 
 unsafe fn lapic_write(off: u32, value: u32) {
@@ -220,41 +200,35 @@ fn build_thread(stack: u64, entry: u64) -> Thread {
     }
 }
 
-pub fn start() -> ! {
+/// 初始化调度线程：thread 0 是当前正在运行的用户态 shell，
+/// 它的 rsp 要等第一次定时器中断才会被保存；thread 1 是 idle。
+pub fn init_threads() {
     let s = sched();
-    let (sa, sb) = match (
-        frame::alloc_frames(STACK_PAGES),
-        frame::alloc_frames(STACK_PAGES),
-    ) {
-        (Some(a), Some(b)) if a != 0 && b != 0 => (a, b),
+    let idle_stack = match frame::alloc_frames(STACK_PAGES) {
+        Some(a) if a != 0 => a,
         _ => {
-            crate::debug_puts("sched: no stack frames\r\n");
-            loop {
-                unsafe { core::arch::asm!("cli; hlt") };
-            }
+            crate::debug_puts("sched: no idle stack\r\n");
+            return;
         }
     };
 
     unsafe {
-        (*s).threads[0] = build_thread(sa as u64, crate::shell::run as *const () as u64);
-        (*s).threads[1] = build_thread(sb as u64, idle_main as *const () as u64);
+        (*s).threads[0] = Thread { rsp: 0 };
+        (*s).threads[1] = build_thread(idle_stack as u64, idle_main as *const () as u64);
         (*s).current = 0;
         (*s).ticks = 0;
 
-        crate::debug_puts("sched: A=");
-        crate::debug_hex(sa as u64);
-        crate::debug_puts(" B=");
-        crate::debug_hex(sb as u64);
-        crate::debug_puts(" tick=lapic\r\n");
-        core::ptr::write(
-            core::ptr::addr_of_mut!(next_sp),
-            (*s).threads[0].rsp + 20 * 8,
-        );
-        core::ptr::write(
-            core::ptr::addr_of_mut!(next_ip),
-            crate::shell::run as *const () as u64,
-        );
-        start_thread();
+        crate::debug_puts("sched: idle stack=");
+        crate::debug_hex(idle_stack as u64);
+        crate::debug_puts("\r\n");
+    }
+}
+
+/// 用户程序退出后停在这里；开中断让定时器继续走
+pub fn halt() -> ! {
+    unsafe { core::arch::asm!("sti") };
+    loop {
+        unsafe { core::arch::asm!("hlt") };
     }
 }
 
