@@ -9,6 +9,26 @@ use sys::{print, print_dec, print_hex, read, sysinfo, SysInfo, STDIN, STDOUT_GRE
 
 const LINE_MAX: usize = 128;
 
+const HELP: &[u8] = br"commands:
+  help               show this list
+  ver                show version
+  sysinfo            system and kernel info
+  ticks              timer interrupt count
+  timer              lapic and tick frequency
+  heap               free page frames
+  clear              clear the screen
+  reboot             reboot the machine
+  poweroff           power off the machine
+files:
+  ls [path]          list a directory
+  cat <path>         print a file
+  echo <text>        print text
+  echo <text> > <p>  write text to a file
+  touch <path>       create an empty file
+  mkdir <path>       create a directory
+  rm <path>          remove a file or empty dir
+";
+
 #[unsafe(no_mangle)]
 #[unsafe(link_section = ".text.entry")]
 pub extern "C" fn _start() -> ! {
@@ -80,10 +100,7 @@ fn execute(line: &[u8], info: &SysInfo) {
     let (cmd, rest) = split_cmd(line);
     match cmd {
         b"" => {}
-        b"help" => print(
-            b"commands: help ver sysinfo ticks timer heap clear reboot poweroff\r\n\
-              files   : ls cat echo touch mkdir rm\r\n",
-        ),
+        b"help" => print(HELP),
         b"ver" => {
             print(b"AlanOS v");
             print(version(info));
