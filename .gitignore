@@ -27,3 +27,4 @@ rustc-ice-*.txt
 /esp/
 *.log
 screen.png
+/OVMF_VARS.fd
