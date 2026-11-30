@@ -77,10 +77,13 @@ fn version(info: &SysInfo) -> &[u8] {
 }
 
 fn execute(line: &[u8], info: &SysInfo) {
-    let cmd = trim(line);
+    let (cmd, rest) = split_cmd(line);
     match cmd {
         b"" => {}
-        b"help" => print(b"commands: help ver sysinfo ticks timer heap clear reboot poweroff\r\n"),
+        b"help" => print(
+            b"commands: help ver sysinfo ticks timer heap clear reboot poweroff\r\n\
+              files   : ls cat echo touch mkdir rm\r\n",
+        ),
         b"ver" => {
             print(b"AlanOS v");
             print(version(info));
@@ -107,12 +110,142 @@ fn execute(line: &[u8], info: &SysInfo) {
         b"clear" => sys::clear(),
         b"reboot" => sys::reboot(),
         b"poweroff" => confirm_poweroff(),
+        b"ls" => cmd_ls(rest),
+        b"cat" => cmd_cat(rest),
+        b"echo" => cmd_echo(rest),
+        b"touch" => cmd_touch(rest),
+        b"mkdir" => cmd_mkdir(rest),
+        b"rm" => cmd_rm(rest),
         other => {
             sys::write(sys::STDERR, b"unknown: ");
             sys::write(sys::STDERR, other);
             print(b"\r\n");
         }
     }
+}
+
+/// 拆成命令名和剩余参数（都已去掉首尾空格）
+fn split_cmd(line: &[u8]) -> (&[u8], &[u8]) {
+    let s = trim(line);
+    match s.iter().position(|&c| c == b' ') {
+        Some(i) => (&s[..i], trim(&s[i + 1..])),
+        None => (s, &s[s.len()..]),
+    }
+}
+
+fn cmd_ls(path: &[u8]) {
+    let path: &[u8] = if path.is_empty() { b"/" } else { path };
+    let fd = sys::open(path, sys::O_RDONLY);
+    if fd == u64::MAX {
+        err(b"ls: not found: ", path);
+        return;
+    }
+
+    let mut name = [0u8; sys::NAME_MAX];
+    loop {
+        let n = sys::read(fd, &mut name);
+        if n == u64::MAX {
+            err(b"ls: read error: ", path);
+            break;
+        }
+        if n == 0 {
+            break;
+        }
+        print(&name[..n as usize]);
+        print(b"\r\n");
+    }
+    sys::close(fd);
+}
+
+fn cmd_cat(path: &[u8]) {
+    if path.is_empty() {
+        err(b"cat: need a path\r\n", b"");
+        return;
+    }
+    let fd = sys::open(path, sys::O_RDONLY);
+    if fd == u64::MAX {
+        err(b"cat: not found: ", path);
+        return;
+    }
+
+    let mut buf = [0u8; 256];
+    loop {
+        let n = sys::read(fd, &mut buf);
+        if n == u64::MAX {
+            err(b"cat: read error: ", path);
+            break;
+        }
+        if n == 0 {
+            break;
+        }
+        print(&buf[..n as usize]);
+    }
+    sys::close(fd);
+}
+
+fn cmd_echo(rest: &[u8]) {
+    // echo text > file
+    if let Some(i) = rest.iter().position(|&c| c == b'>') {
+        let text = trim(&rest[..i]);
+        let path = trim(&rest[i + 1..]);
+        if path.is_empty() {
+            err(b"echo: need a path after '>'\r\n", b"");
+            return;
+        }
+        let fd = sys::open(path, sys::O_WRONLY | sys::O_CREAT | sys::O_TRUNC);
+        if fd == u64::MAX {
+            err(b"echo: cannot create: ", path);
+            return;
+        }
+        sys::write(fd, text);
+        sys::write(fd, b"\r\n");
+        sys::close(fd);
+        return;
+    }
+
+    print(rest);
+    print(b"\r\n");
+}
+
+fn cmd_touch(path: &[u8]) {
+    if path.is_empty() {
+        err(b"touch: need a path\r\n", b"");
+        return;
+    }
+    let fd = sys::open(path, sys::O_WRONLY | sys::O_CREAT);
+    if fd == u64::MAX {
+        err(b"touch: failed: ", path);
+        return;
+    }
+    sys::close(fd);
+}
+
+fn cmd_mkdir(path: &[u8]) {
+    if path.is_empty() {
+        err(b"mkdir: need a path\r\n", b"");
+        return;
+    }
+    if sys::mkdir(path) == u64::MAX {
+        err(b"mkdir: failed: ", path);
+    }
+}
+
+fn cmd_rm(path: &[u8]) {
+    if path.is_empty() {
+        err(b"rm: need a path\r\n", b"");
+        return;
+    }
+    if sys::unlink(path) == u64::MAX {
+        err(b"rm: failed: ", path);
+    }
+}
+
+fn err(msg: &[u8], arg: &[u8]) {
+    sys::write(sys::STDERR, msg);
+    if !arg.is_empty() {
+        sys::write(sys::STDERR, arg);
+    }
+    print(b"\r\n");
 }
 
 fn cmd_sysinfo(info: &SysInfo) {

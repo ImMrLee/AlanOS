@@ -11,9 +11,10 @@ idle 线程。
 
 - UEFI 直接引导，4/5 级分页，内核恒等映射 + 独立用户地址空间
 - 物理页帧分配器与内核堆
-- ELF64 加载器与 ring 3 用户程序
+- ELF64 加载器与 ring 3 用户程序，支持 PIE 的 `R_X86_64_RELATIVE` 重定位
 - `int 0x80` 与 `syscall`/`sysret` 系统调用
 - 用户态 shell（ring 3），内核只负责系统调用、调度和 idle
+- 内存文件系统 ramfs（固定 inode 表 + 数据池）
 - LAPIC 定时器与轮转调度
 - PS/2 键盘、framebuffer 文本控制台
 
@@ -25,12 +26,19 @@ idle 线程。
 | 编号 | 名称 | 参数 | 说明 |
 |---|---|---|---|
 | 0 | `exit` | — | 退出用户程序，CPU 进入 idle |
-| 1 | `write` | `fd, ptr, len` | `fd=1` 控制台，`2` 红色，`3` 绿色 |
-| 2 | `read` | `fd, ptr, len` | `fd=0` 键盘，阻塞到至少读到 1 字节 |
+| 1 | `write` | `fd, ptr, len` | `fd=1` 控制台，`2` 红色，`3` 绿色；`fd>=4` 写文件 |
+| 2 | `read` | `fd, ptr, len` | `fd=0` 键盘，阻塞到至少读到 1 字节；`fd>=4` 读文件/目录 |
 | 3 | `clear` | — | 清屏并重画标题栏 |
 | 4 | `reboot` | — | 复位 |
 | 5 | `poweroff` | — | 关机 |
 | 6 | `sysinfo` | `buf, len` | 填充 `SysInfo` 结构体（版本、内存、屏幕、定时器、ticks） |
+| 7 | `open` | `path, len, flags` | 返回文件 fd（≥4），失败 `u64::MAX` |
+| 8 | `close` | `fd` | 关闭文件 fd |
+| 9 | `unlink` | `path, len` | 删除文件或空目录 |
+| 10 | `mkdir` | `path, len` | 新建目录 |
+
+`open` 的 flags 与常见系统一致：`O_RDONLY=0`、`O_WRONLY=1`、`O_RDWR=2`、
+`O_CREAT=0x40`、`O_TRUNC=0x200`、`O_APPEND=0x400`。
 
 用户指针会被校验在 `USER_BASE..USER_BASE+0x104000`（程序段 + 用户栈）内，
 越界直接拒绝，不会让内核崩掉。
@@ -38,6 +46,28 @@ idle 线程。
 开机后内核直接进入 ring 3 的 shell，所有命令都在用户态执行。
 shell 等键盘时用 `sti; hlt` 睡眠，定时器中断把 CPU 切到 idle 线程，
 所以 `ticks` 会正常走、CPU 也不会空转。
+
+## 文件系统
+
+`ramfs` 是纯内存文件系统，不持久化：重启即清空。
+
+- 最多 32 个 inode，文件名最长 32 字节，单文件最大 8 KiB
+- 数据池 256 KiB，放在内核 `.bss`
+- 路径相对根目录，`/a/b` 与 `a/b` 等价
+- 目录用 `read(fd)` 每次返回一个子项名字，读完返回 0
+- 根目录预置 `/readme.txt`
+
+shell 里的文件命令：
+
+```
+ls [path]             列出目录
+cat <path>            显示文件
+echo <text> > <path>  覆盖写入文件（自动加换行）
+echo <text>           直接打印
+touch <path>          创建空文件
+mkdir <path>          创建目录
+rm <path>             删除文件或空目录
+```
 
 ## 构建/使用
 日常测试可以在qemu进行

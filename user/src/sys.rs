@@ -20,6 +20,23 @@ pub const SYS_CLEAR: u64 = 3;
 pub const SYS_REBOOT: u64 = 4;
 pub const SYS_POWEROFF: u64 = 5;
 pub const SYS_SYSINFO: u64 = 6;
+pub const SYS_OPEN: u64 = 7;
+pub const SYS_CLOSE: u64 = 8;
+pub const SYS_UNLINK: u64 = 9;
+pub const SYS_MKDIR: u64 = 10;
+
+/// 文件 fd 从 4 开始，0..=3 是控制台和键盘
+pub const FD_FIRST: u64 = 4;
+
+/// 文件名最大长度，和内核 ramfs 一致
+pub const NAME_MAX: usize = 32;
+
+pub const O_RDONLY: u32 = 0;
+pub const O_WRONLY: u32 = 1;
+pub const O_RDWR: u32 = 2;
+pub const O_CREAT: u32 = 0x40;
+pub const O_TRUNC: u32 = 0x200;
+pub const O_APPEND: u32 = 0x400;
 
 /// 必须和内核 `src/main.rs` 的 `SysInfo` 完全一致
 #[repr(C)]
@@ -120,6 +137,25 @@ pub fn poweroff() -> ! {
     loop {
         core::hint::spin_loop();
     }
+}
+
+// ---------------- 文件 ----------------
+
+/// open(path, flags) -> fd，失败返回 u64::MAX
+pub fn open(path: &[u8], flags: u32) -> u64 {
+    unsafe { syscall3(SYS_OPEN, path.as_ptr() as u64, path.len() as u64, flags as u64) }
+}
+
+pub fn close(fd: u64) -> u64 {
+    unsafe { syscall3(SYS_CLOSE, fd, 0, 0) }
+}
+
+pub fn unlink(path: &[u8]) -> u64 {
+    unsafe { syscall3(SYS_UNLINK, path.as_ptr() as u64, path.len() as u64, 0) }
+}
+
+pub fn mkdir(path: &[u8]) -> u64 {
+    unsafe { syscall3(SYS_MKDIR, path.as_ptr() as u64, path.len() as u64, 0) }
 }
 
 // ---------------- 输出小工具 ----------------

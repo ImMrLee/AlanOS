@@ -10,6 +10,7 @@ mod heap;
 mod sched;
 mod console;
 mod keyboard;
+mod ramfs;
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
@@ -154,35 +155,40 @@ core::arch::global_asm!(
     r#"
     .section .text
     .global exc_de
-    exc_de:
+    .macro EXC_NOERR num
         sub rsp, 0x28
-        mov rcx, 0
+        mov rcx, \num
+        xor edx, edx
+        xor r8d, r8d
+        xor r9d, r9d
         call exception_handler
         hlt
+    .endm
+    .macro EXC_ERR num
+        mov rcx, \num
+        mov rdx, [rsp]
+        mov r8, [rsp + 8]
+        mov r9, [rsp + 32]
+        sub rsp, 0x28
+        call exception_handler
+        hlt
+    .endm
+
+    .global exc_de
+    exc_de:
+        EXC_NOERR 0
     .global exc_ud
     exc_ud:
-        sub rsp, 0x28
-        mov rcx, 6
-        call exception_handler
-        hlt
+        EXC_NOERR 6
     .global exc_df
     exc_df:
-        sub rsp, 0x28
-        mov rcx, 8
-        call exception_handler
-        hlt
+        EXC_ERR 8
     .global exc_gp
     exc_gp:
-        sub rsp, 0x28
-        mov rcx, 13
-        call exception_handler
-        hlt
+        EXC_ERR 13
     .global exc_pf
     exc_pf:
-        sub rsp, 0x28
-        mov rcx, 14
-        call exception_handler
-        hlt
+        EXC_ERR 14
 
     .global reload_cs
     reload_cs:
@@ -598,6 +604,10 @@ unsafe fn run(image: EfiHandle, st: *mut EfiSystemTable) -> ! {
         // 控制台必须在进用户态之前初始化，用户程序的 write 才能直接输出
         console::init();
 
+        // 内存文件系统：根目录 + /readme.txt
+        ramfs::init();
+        show_stage(b"S13 ramfs ok", (*fi).green);
+
         // 线程 0 = 当前用户态 shell，线程 1 = idle
         sched::init_threads();
 
@@ -606,7 +616,7 @@ unsafe fn run(image: EfiHandle, st: *mut EfiSystemTable) -> ! {
         debug_puts("stage2: setup cycles=");
         debug_u64(t1 - t0);
         debug_puts("\r\n");
-        show_stage(b"S11 ring3", (*fi).green);
+        show_stage(b"S14 ring3", (*fi).green);
         debug_puts("stage2: entering ring 3\r\n");
         enter_user(user_entry, user_stack_top);
     }
@@ -792,7 +802,127 @@ fn load_elf(pt_phys: u64, bytes: &[u8]) -> Option<u64> {
             }
         }
 
+        // ---- 应用动态重定位 ----
+        // 用户程序是 PIE（ET_DYN），但链接地址固定在 USER_BASE，
+        // 内核又按链接地址加载，所以 R_X86_64_RELATIVE 只需要写入 addend。
+        apply_user_relocations(pt_phys, bytes, hdr)?;
+
         Some(hdr.e_entry)
+    }
+}
+
+#[repr(C)]
+struct Elf64Dyn {
+    d_tag: i64,
+    d_val: u64,
+}
+
+#[repr(C)]
+struct Elf64Rela {
+    r_offset: u64,
+    r_info: u64,
+    r_addend: i64,
+}
+
+/// 把用户虚拟地址换算成 ELF 文件里的偏移
+fn user_va_to_file(hdr: &Elf64Ehdr, bytes: &[u8], va: u64) -> Option<usize> {
+    unsafe {
+        for i in 0..hdr.e_phnum as usize {
+            let off = hdr.e_phoff as usize + i * hdr.e_phentsize as usize;
+            if off + core::mem::size_of::<Elf64Phdr>() > bytes.len() {
+                return None;
+            }
+            let ph = &*(bytes.as_ptr().add(off) as *const Elf64Phdr);
+            if ph.p_type != 1 {
+                continue;
+            }
+            if va >= ph.p_vaddr && va < ph.p_vaddr + ph.p_filesz {
+                return Some((ph.p_offset + (va - ph.p_vaddr)) as usize);
+            }
+        }
+        None
+    }
+}
+
+fn apply_user_relocations(
+    pt_phys: u64,
+    bytes: &[u8],
+    hdr: &Elf64Ehdr,
+) -> Option<()> {
+    unsafe {
+        // 找 PT_DYNAMIC
+        let mut dyn_off = 0usize;
+        let mut dyn_size = 0usize;
+        for i in 0..hdr.e_phnum as usize {
+            let off = hdr.e_phoff as usize + i * hdr.e_phentsize as usize;
+            if off + core::mem::size_of::<Elf64Phdr>() > bytes.len() {
+                return None;
+            }
+            let ph = &*(bytes.as_ptr().add(off) as *const Elf64Phdr);
+            if ph.p_type == 2 {
+                dyn_off = ph.p_offset as usize;
+                dyn_size = ph.p_filesz as usize;
+                break;
+            }
+        }
+        if dyn_size == 0 {
+            return Some(());
+        }
+        if dyn_off + dyn_size > bytes.len() {
+            return None;
+        }
+
+        let mut rela_va = 0u64;
+        let mut rela_sz = 0u64;
+        let mut rela_ent = core::mem::size_of::<Elf64Rela>() as u64;
+
+        let mut p = dyn_off;
+        while p + core::mem::size_of::<Elf64Dyn>() <= dyn_off + dyn_size {
+            let d = &*(bytes.as_ptr().add(p) as *const Elf64Dyn);
+            match d.d_tag {
+                0 => break,   // DT_NULL
+                7 => rela_va = d.d_val,   // DT_RELA
+                8 => rela_sz = d.d_val,   // DT_RELASZ
+                9 => rela_ent = d.d_val,  // DT_RELAENT
+                _ => {}
+            }
+            p += core::mem::size_of::<Elf64Dyn>();
+        }
+
+        if rela_va == 0 || rela_sz == 0 {
+            return Some(());
+        }
+        if rela_ent as usize != core::mem::size_of::<Elf64Rela>() {
+            debug_puts("elf: unsupported relaent\r\n");
+            return None;
+        }
+
+        let mut count = rela_sz / rela_ent;
+        let mut off = user_va_to_file(hdr, bytes, rela_va)?;
+        while count > 0 {
+            if off + core::mem::size_of::<Elf64Rela>() > bytes.len() {
+                return None;
+            }
+            let r = &*(bytes.as_ptr().add(off) as *const Elf64Rela);
+            match (r.r_info & 0xFFFF_FFFF) as u32 {
+                8 => {
+                    // R_X86_64_RELATIVE：加载地址 == 链接地址，所以值就是 addend
+                    let (pa, _) = get_or_alloc_page(pt_phys, r.r_offset & !0xFFF)?;
+                    let dst = (pa + (r.r_offset & 0xFFF)) as *mut u64;
+                    dst.write_unaligned(r.r_addend as u64);
+                }
+                t => {
+                    debug_puts("elf: unsupported reloc\r\n");
+                    debug_u64(t as u64);
+                    debug_puts("\r\n");
+                    return None;
+                }
+            }
+            off += rela_ent as usize;
+            count -= 1;
+        }
+
+        Some(())
     }
 }
 
@@ -1002,9 +1132,19 @@ fn exit_boot_services(
 // ---------------- 异常处理 ----------------
 
 #[unsafe(no_mangle)]
-pub extern "efiapi" fn exception_handler(vector: u64) -> ! {
+pub extern "efiapi" fn exception_handler(vector: u64, err: u64, rip: u64, rsp: u64) -> ! {
+    let cr2: u64;
+    unsafe { core::arch::asm!("mov {}, cr2", out(reg) cr2) };
     debug_puts("EXC vector=");
     debug_u64(vector);
+    debug_puts(" err=");
+    debug_hex(err);
+    debug_puts(" rip=");
+    debug_hex(rip);
+    debug_puts(" cr2=");
+    debug_hex(cr2);
+    debug_puts(" rsp=");
+    debug_hex(rsp);
     debug_puts("\r\n");
 
     let fi = fb_info();
@@ -1079,6 +1219,18 @@ fn user_slice(ptr: u64, len: u64) -> Option<&'static mut [u8]> {
     Some(unsafe { core::slice::from_raw_parts_mut(ptr as *mut u8, len as usize) })
 }
 
+/// 只读版本，给路径用
+fn user_path(ptr: u64, len: u64) -> Option<&'static [u8]> {
+    if len == 0 || ptr < USER_BASE {
+        return None;
+    }
+    let off = ptr - USER_BASE;
+    if off.checked_add(len)? > USER_LIMIT {
+        return None;
+    }
+    Some(unsafe { core::slice::from_raw_parts(ptr as *const u8, len as usize) })
+}
+
 #[unsafe(no_mangle)]
 pub extern "efiapi" fn syscall_dispatch(sysno: u64, arg0: u64, arg1: u64, arg2: u64) -> u64 {
     match sysno {
@@ -1109,6 +1261,12 @@ pub extern "efiapi" fn syscall_dispatch(sysno: u64, arg0: u64, arg1: u64, arg2: 
                     console::write(buf);
                     console::reset_fg();
                 }
+                fd if fd >= ramfs::FD_FIRST => {
+                    return match ramfs::write_fd(fd, buf) {
+                        Some(n) => n as u64,
+                        None => u64::MAX,
+                    };
+                }
                 _ => {
                     debug_puts("USER: write bad fd\r\n");
                     return u64::MAX;
@@ -1117,12 +1275,8 @@ pub extern "efiapi" fn syscall_dispatch(sysno: u64, arg0: u64, arg1: u64, arg2: 
             arg2
         }
 
-        // read(fd, buf, len) -> 读到的字节数（至少 1）
+        // read(fd, buf, len) -> 读到的字节数
         2 => {
-            if arg0 != 0 {
-                debug_puts("USER: read bad fd\r\n");
-                return u64::MAX;
-            }
             let buf = match user_slice(arg1, arg2) {
                 Some(b) => b,
                 None => {
@@ -1130,6 +1284,19 @@ pub extern "efiapi" fn syscall_dispatch(sysno: u64, arg0: u64, arg1: u64, arg2: 
                     return u64::MAX;
                 }
             };
+
+            // 文件/目录：直接交给 ramfs
+            if arg0 >= ramfs::FD_FIRST {
+                return match ramfs::read_fd(arg0, buf) {
+                    Some(n) => n as u64,
+                    None => u64::MAX,
+                };
+            }
+
+            if arg0 != 0 {
+                debug_puts("USER: read bad fd\r\n");
+                return u64::MAX;
+            }
             // syscall 入口用 FMASK 清了 IF，这里只能自己开中断再睡：
             // 定时器会把 CPU 切到 idle，下一个 tick 再切回来，顺便让 ticks 走起来
             let first = loop {
@@ -1183,6 +1350,53 @@ pub extern "efiapi" fn syscall_dispatch(sysno: u64, arg0: u64, arg1: u64, arg2: 
             };
             buf[..size].copy_from_slice(bytes);
             0
+        }
+
+        // open(path, len, flags) -> fd，失败 u64::MAX
+        7 => {
+            let path = match user_path(arg0, arg1) {
+                Some(p) => p,
+                None => return u64::MAX,
+            };
+            match ramfs::open(path, arg2 as u32) {
+                Some(fd) => fd,
+                None => u64::MAX,
+            }
+        }
+
+        // close(fd) -> 0，失败 u64::MAX
+        8 => {
+            if ramfs::close(arg0) {
+                0
+            } else {
+                u64::MAX
+            }
+        }
+
+        // unlink(path, len) -> 0，失败 u64::MAX
+        9 => {
+            let path = match user_path(arg0, arg1) {
+                Some(p) => p,
+                None => return u64::MAX,
+            };
+            if ramfs::unlink(path) {
+                0
+            } else {
+                u64::MAX
+            }
+        }
+
+        // mkdir(path, len) -> 0，失败 u64::MAX
+        10 => {
+            let path = match user_path(arg0, arg1) {
+                Some(p) => p,
+                None => return u64::MAX,
+            };
+            if ramfs::mkdir(path) {
+                0
+            } else {
+                u64::MAX
+            }
         }
 
         _ => {
