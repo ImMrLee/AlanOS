@@ -94,7 +94,7 @@ pub fn init() {
     }
 
     if let Some(f) = open(b"/readme.txt", O_WRONLY | O_CREAT | O_TRUNC) {
-        write_fd(f, b"AlanOS ramfs: try 'ls', 'cat readme.txt', 'echo hi > /a.txt'\r\n");
+        write_fd(f, b"Welcome to AlanOS, Made With Rust And Heart.\r\n");
         close(f);
     }
 }
@@ -222,6 +222,13 @@ pub fn unlink(path: &[u8]) -> bool {
         (*ino).name_len = 0;
     }
     true
+}
+
+/// 返回 (是否目录, 文件大小)
+pub fn stat(path: &[u8]) -> Option<(bool, usize)> {
+    let idx = lookup(path)?;
+    let ino = inode(idx);
+    unsafe { Some(((*ino).is_dir, (*ino).size)) }
 }
 
 pub fn open(path: &[u8], flags: u32) -> Option<u64> {

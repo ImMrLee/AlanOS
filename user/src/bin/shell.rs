@@ -6,7 +6,9 @@
 use user::sys;
 use user::sys::{print, print_dec, print_hex, read, sysinfo, SysInfo, STDIN, STDOUT_GREEN};
 
-const LINE_MAX: usize = 128;
+const LINE_MAX: usize = 64;
+const HIST_MAX: usize = 8;
+const PROMPT: &[u8] = b"alanos> ";
 
 const HELP: &[u8] = br"commands:
   help               show this list
@@ -19,7 +21,7 @@ const HELP: &[u8] = br"commands:
   reboot             reboot the machine
   poweroff           power off the machine
 files:
-  ls [path]          list a directory
+  ls [path]          list a directory (dirs end with /)
   cat <path>         print a file
   echo <text>        print text
   echo <text> > <p>  write text to a file
@@ -36,6 +38,15 @@ processes:
 programs:
   hello              print pid and exit
   spin               heartbeat every ~1.5s, 5 times
+  osconf             settings: system / display / power
+  edit [path]        text editor (default /edit.txt)
+  games              games launcher
+keys:
+  left / right       move the cursor
+  up / down          command history
+  backspace          delete before the cursor
+  tab                complete command / program / path names
+  ctrl-c             cancel input / leave osconf
 ";
 
 #[unsafe(no_mangle)]
@@ -43,9 +54,15 @@ programs:
 pub extern "C" fn _start() -> ! {
     sys::clear();
     welcome();
+    sys::cursor_col(PROMPT.len() as u64);
+    sys::cursor(true);
 
-    let mut line = [0u8; LINE_MAX];
-    let mut len = 0usize;
+    let mut ed = Editor::new();
+    let mut info = SysInfo::ZERO;
+    sysinfo(&mut info);
+    ed.max_len = max_input(&info);
+
+    let mut hist = History::new();
     let mut keys = [0u8; 16];
 
     loop {
@@ -58,28 +75,217 @@ pub extern "C" fn _start() -> ! {
         for &c in &keys[..n] {
             match c {
                 b'\n' => {
+                    sys::cursor(false);
                     print(b"\r\n");
+                    hist.push(&ed.line[..ed.len]);
+                    hist.nav = hist.count;
+
                     let mut info = SysInfo::ZERO;
                     sysinfo(&mut info);
-                    execute(&line[..len], &info);
-                    len = 0;
+                    execute(&ed.line[..ed.len], &info);
+
+                    // 命令可能改了控制台字号（例如 Settings），重新取一次
+                    let mut after = SysInfo::ZERO;
+                    sysinfo(&mut after);
+                    ed.max_len = max_input(&after);
+
+                    ed.reset();
                     prompt();
+                    sys::cursor_col(PROMPT.len() as u64);
+                    sys::cursor(true);
+                }
+                b'\t' => complete(&mut ed),
+                0x03 => {
+                    // Ctrl+C：放弃当前输入，回到提示符
+                    sys::cursor(false);
+                    print(b"^C\r\n");
+                    ed.reset();
+                    hist.nav = hist.count;
+                    prompt();
+                    sys::cursor_col(PROMPT.len() as u64);
+                    sys::cursor(true);
                 }
                 8 => {
-                    if len > 0 {
-                        len -= 1;
-                        print(b"\x08");
+                    if ed.backspace() {
+                        ed.redraw();
+                    }
+                }
+                sys::KEY_LEFT => {
+                    if ed.pos > 0 {
+                        ed.pos -= 1;
+                        sys::cursor_col((PROMPT.len() + ed.pos) as u64);
+                    }
+                }
+                sys::KEY_RIGHT => {
+                    if ed.pos < ed.len {
+                        ed.pos += 1;
+                        sys::cursor_col((PROMPT.len() + ed.pos) as u64);
+                    }
+                }
+                sys::KEY_UP => {
+                    if let Some(entry) = hist.up() {
+                        ed.set(entry);
+                        ed.redraw();
+                    }
+                }
+                sys::KEY_DOWN => {
+                    if let Some(entry) = hist.down() {
+                        ed.set(entry);
+                        ed.redraw();
                     }
                 }
                 0x20..=0x7e => {
-                    if len + 1 < LINE_MAX {
-                        line[len] = c;
-                        len += 1;
-                        print(&[c]);
+                    if ed.insert(c) {
+                        ed.redraw();
                     }
                 }
                 _ => {}
             }
+        }
+    }
+}
+
+/// 一行输入：缓冲区、光标位置、以及屏幕上上一次画出的长度
+struct Editor {
+    line: [u8; LINE_MAX],
+    len: usize,
+    pos: usize,
+    shown: usize,
+    max_len: usize,
+}
+
+impl Editor {
+    const fn new() -> Editor {
+        Editor {
+            line: [0; LINE_MAX],
+            len: 0,
+            pos: 0,
+            shown: 0,
+            max_len: LINE_MAX,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.len = 0;
+        self.pos = 0;
+        self.shown = 0;
+    }
+
+    fn insert(&mut self, c: u8) -> bool {
+        if self.len >= self.max_len {
+            return false;
+        }
+        let p = self.pos;
+        self.line.copy_within(p..self.len, p + 1);
+        self.line[p] = c;
+        self.len += 1;
+        self.pos += 1;
+        true
+    }
+
+    fn backspace(&mut self) -> bool {
+        if self.pos == 0 {
+            return false;
+        }
+        let p = self.pos - 1;
+        self.line.copy_within(self.pos..self.len, p);
+        self.len -= 1;
+        self.pos = p;
+        true
+    }
+
+    fn set(&mut self, s: &[u8]) {
+        let n = s.len().min(LINE_MAX).min(self.max_len);
+        self.line[..n].copy_from_slice(&s[..n]);
+        self.len = n;
+        self.pos = n;
+    }
+
+    /// 整行重画：回车、提示符、内容、清掉多余尾巴，最后把光标放回 pos
+    fn redraw(&mut self) {
+        sys::cursor(false);
+        print(b"\r");
+        prompt();
+        print(&self.line[..self.len]);
+        if self.shown > self.len {
+            for _ in self.len..self.shown {
+                print(b" ");
+            }
+        }
+        self.shown = self.len;
+        sys::cursor_col((PROMPT.len() + self.pos) as u64);
+        sys::cursor(true);
+    }
+}
+
+/// 命令历史，环形保存最近 HIST_MAX 条
+struct History {
+    buf: [[u8; LINE_MAX]; HIST_MAX],
+    lens: [usize; HIST_MAX],
+    count: usize,
+    next: usize,
+    nav: usize,
+}
+
+impl History {
+    const fn new() -> History {
+        History {
+            buf: [[0; LINE_MAX]; HIST_MAX],
+            lens: [0; HIST_MAX],
+            count: 0,
+            next: 0,
+            nav: 0,
+        }
+    }
+
+    fn push(&mut self, s: &[u8]) {
+        if s.is_empty() {
+            return;
+        }
+        if self.count > 0 {
+            let last = (self.next + HIST_MAX - 1) % HIST_MAX;
+            if self.lens[last] == s.len() && &self.buf[last][..s.len()] == s {
+                return;
+            }
+        }
+        let n = s.len().min(LINE_MAX);
+        self.buf[self.next][..n].copy_from_slice(&s[..n]);
+        self.lens[self.next] = n;
+        self.next = (self.next + 1) % HIST_MAX;
+        if self.count < HIST_MAX {
+            self.count += 1;
+        }
+        self.nav = self.count;
+    }
+
+    fn get(&self, k: usize) -> &[u8] {
+        let start = (self.next + HIST_MAX - self.count) % HIST_MAX;
+        let i = (start + k) % HIST_MAX;
+        &self.buf[i][..self.lens[i]]
+    }
+
+    fn up(&mut self) -> Option<&[u8]> {
+        if self.count == 0 {
+            return None;
+        }
+        if self.nav >= self.count {
+            self.nav = self.count - 1;
+        } else if self.nav > 0 {
+            self.nav -= 1;
+        }
+        Some(self.get(self.nav))
+    }
+
+    fn down(&mut self) -> Option<&[u8]> {
+        if self.count == 0 {
+            return None;
+        }
+        if self.nav + 1 < self.count {
+            self.nav += 1;
+            Some(self.get(self.nav))
+        } else {
+            self.nav = self.count;
+            Some(&[])
         }
     }
 }
@@ -94,7 +300,16 @@ fn welcome() {
 }
 
 fn prompt() {
-    sys::write(STDOUT_GREEN, b"alanos> ");
+    sys::write(STDOUT_GREEN, PROMPT);
+}
+
+/// 当前控制台宽度下允许输入的最大字符数，避免折行
+fn max_input(info: &SysInfo) -> usize {
+    let cols = info.console_cols as usize;
+    if cols == 0 {
+        return LINE_MAX;
+    }
+    cols.saturating_sub(PROMPT.len()).clamp(8, LINE_MAX)
 }
 
 fn version(info: &SysInfo) -> &[u8] {
@@ -152,6 +367,9 @@ fn execute(line: &[u8], info: &SysInfo) {
             print_dec(sys::getpid());
             print(b"\r\n");
         }
+        b"osconf" => cmd_osconf(),
+        b"edit" => cmd_edit(rest),
+        b"games" => cmd_games(),
         other => {
             sys::write(sys::STDERR, b"unknown: ");
             sys::write(sys::STDERR, other);
@@ -178,6 +396,7 @@ fn cmd_ls(path: &[u8]) {
     }
 
     let mut name = [0u8; sys::NAME_MAX];
+    let mut full = [0u8; 160];
     loop {
         let n = sys::read(fd, &mut name);
         if n == u64::MAX {
@@ -187,10 +406,57 @@ fn cmd_ls(path: &[u8]) {
         if n == 0 {
             break;
         }
-        print(&name[..n as usize]);
-        print(b"\r\n");
+        let n = (n as usize).min(name.len());
+        let entry = &name[..n];
+
+        let mut is_dir = false;
+        if let Some(len) = join_path(path, entry, &mut full) {
+            let mut st = sys::Stat::ZERO;
+            if sys::stat(&full[..len], &mut st) == 0 && st.kind == sys::STAT_DIR {
+                is_dir = true;
+            }
+        }
+
+        if is_dir {
+            // 目录用强调色显示，并在名字后面加 '/'
+            let mut tmp = [0u8; sys::NAME_MAX + 1];
+            tmp[..n].copy_from_slice(entry);
+            tmp[n] = b'/';
+            sys::write(sys::STDOUT_GREEN, &tmp[..n + 1]);
+            print(b"\r\n");
+        } else {
+            print(entry);
+            print(b"\r\n");
+        }
     }
     sys::close(fd);
+}
+
+/// 把目录和子项拼成完整路径，返回长度
+fn join_path(dir: &[u8], name: &[u8], out: &mut [u8; 160]) -> Option<usize> {
+    let mut n;
+    if dir == b"/" {
+        out[0] = b'/';
+        n = 1usize;
+    } else {
+        if dir.len() > out.len() {
+            return None;
+        }
+        out[..dir.len()].copy_from_slice(dir);
+        n = dir.len();
+        if n == 0 || out[n - 1] != b'/' {
+            if n >= out.len() {
+                return None;
+            }
+            out[n] = b'/';
+            n += 1;
+        }
+    }
+    if n + name.len() > out.len() {
+        return None;
+    }
+    out[n..n + name.len()].copy_from_slice(name);
+    Some(n + name.len())
 }
 
 fn cmd_cat(path: &[u8]) {
@@ -343,6 +609,46 @@ fn cmd_wait(rest: &[u8]) {
     print(b"\r\n");
 }
 
+fn cmd_osconf() {
+    let pid = sys::spawn(b"osconf");
+    if pid == u64::MAX {
+        err(b"osconf: cannot start\r\n", b"");
+        return;
+    }
+    sys::wait(pid);
+    // osconf 退出时已经清屏；这里再恢复一次，防止它异常结束
+    sys::header(0);
+    sys::clear();
+}
+
+fn cmd_edit(rest: &[u8]) {
+    let default = b"/edit.txt";
+    let path: &[u8] = if rest.is_empty() { &default[..] } else { rest };
+    if sys::set_arg(path) == u64::MAX {
+        err(b"edit: bad path\r\n", b"");
+        return;
+    }
+    let pid = sys::spawn(b"edit");
+    if pid == u64::MAX {
+        err(b"edit: cannot start\r\n", b"");
+        return;
+    }
+    sys::wait(pid);
+    sys::header(0);
+    sys::clear();
+}
+
+fn cmd_games() {
+    let pid = sys::spawn(b"games");
+    if pid == u64::MAX {
+        err(b"games: cannot start\r\n", b"");
+        return;
+    }
+    sys::wait(pid);
+    sys::header(0);
+    sys::clear();
+}
+
 fn cmd_exec(name: &[u8]) {
     if name.is_empty() {
         err(b"exec: need a program name\r\n", b"");
@@ -423,6 +729,191 @@ fn confirm_poweroff() {
             _ => {}
         }
     }
+}
+
+const COMMANDS: &[&str] = &[
+    "help", "ver", "sysinfo", "ticks", "timer", "heap", "clear", "reboot", "poweroff", "ls",
+    "cat", "echo", "touch", "mkdir", "rm", "run", "bg", "wait", "exec", "ps", "pid", "osconf",
+    "edit", "games",
+];
+
+const PROGRAMS: &[&str] = &["shell", "hello", "spin", "osconf", "edit", "games"];
+
+const MAX_MATCHES: usize = 24;
+
+fn is_path_cmd(cmd: &[u8]) -> bool {
+    cmd == b"ls"
+        || cmd == b"cat"
+        || cmd == b"rm"
+        || cmd == b"touch"
+        || cmd == b"mkdir"
+        || cmd == b"edit"
+}
+
+fn push_match(
+    out: &mut [[u8; LINE_MAX]; MAX_MATCHES],
+    lens: &mut [usize; MAX_MATCHES],
+    total: &mut usize,
+    prefix: &[u8],
+    s: &[u8],
+) {
+    if *total >= MAX_MATCHES || s.len() > LINE_MAX || !s.starts_with(prefix) {
+        return;
+    }
+    out[*total][..s.len()].copy_from_slice(s);
+    lens[*total] = s.len();
+    *total += 1;
+}
+
+/// 把 `token_prefix` 当作文件路径，从 ramfs 里列出以它开头的项
+fn path_matches(
+    token_prefix: &[u8],
+    out: &mut [[u8; LINE_MAX]; MAX_MATCHES],
+    lens: &mut [usize; MAX_MATCHES],
+    total: &mut usize,
+) {
+    let slash = token_prefix.iter().rposition(|&c| c == b'/');
+    let (dir_prefix, base, dir_path): (&[u8], &[u8], &[u8]) = match slash {
+        Some(i) => (&token_prefix[..=i], &token_prefix[i + 1..], {
+            if i == 0 {
+                b"/"
+            } else {
+                &token_prefix[..i]
+            }
+        }),
+        None => (&token_prefix[..0], token_prefix, b"/"),
+    };
+
+    let fd = sys::open(dir_path, sys::O_RDONLY);
+    if fd == u64::MAX {
+        return;
+    }
+
+    let mut name = [0u8; sys::NAME_MAX];
+    loop {
+        let n = sys::read(fd, &mut name);
+        if n == u64::MAX || n == 0 {
+            break;
+        }
+        let n = (n as usize).min(name.len());
+        let entry = &name[..n];
+        if !entry.starts_with(base) {
+            continue;
+        }
+        let len = dir_prefix.len() + entry.len();
+        if *total >= MAX_MATCHES || len > LINE_MAX {
+            break;
+        }
+        out[*total][..dir_prefix.len()].copy_from_slice(dir_prefix);
+        out[*total][dir_prefix.len()..len].copy_from_slice(entry);
+        lens[*total] = len;
+        *total += 1;
+    }
+    sys::close(fd);
+}
+
+fn complete(ed: &mut Editor) {
+    // 当前 token 的范围
+    let mut start = ed.pos;
+    while start > 0 && ed.line[start - 1] != b' ' {
+        start -= 1;
+    }
+    let mut end = ed.pos;
+    while end < ed.len && ed.line[end] != b' ' {
+        end += 1;
+    }
+    let prefix = &ed.line[start..ed.pos];
+
+    // 第几个参数（0 = 命令，1 = 第一个参数）
+    let mut index = 0usize;
+    for &c in &ed.line[..start] {
+        if c == b' ' {
+            index += 1;
+        }
+    }
+
+    let mut cand = [[0u8; LINE_MAX]; MAX_MATCHES];
+    let mut lens = [0usize; MAX_MATCHES];
+    let mut total = 0usize;
+
+    if index == 0 {
+        for cmd in COMMANDS {
+            push_match(&mut cand, &mut lens, &mut total, prefix, cmd.as_bytes());
+        }
+    } else if index == 1 {
+        let cmd = trim(&ed.line[..start.saturating_sub(1)]);
+        if cmd == b"run" || cmd == b"bg" || cmd == b"exec" {
+            for prog in PROGRAMS {
+                push_match(&mut cand, &mut lens, &mut total, prefix, prog.as_bytes());
+            }
+        } else if is_path_cmd(cmd) {
+            path_matches(prefix, &mut cand, &mut lens, &mut total);
+        } else {
+            return;
+        }
+    } else {
+        return;
+    }
+
+    if total == 0 {
+        return;
+    }
+
+    // 多个候选的公共前缀
+    let mut common = 0usize;
+    if total > 1 {
+        'outer: loop {
+            let first = &cand[0][..lens[0]];
+            if common >= first.len() {
+                break;
+            }
+            let ch = first[common];
+            for i in 1..total {
+                let b = &cand[i][..lens[i]];
+                if common >= b.len() || b[common] != ch {
+                    break 'outer;
+                }
+            }
+            common += 1;
+        }
+    }
+
+    if total == 1 || common > prefix.len() {
+        let word: &[u8] = if total == 1 {
+            &cand[0][..lens[0]]
+        } else {
+            &cand[0][..common]
+        };
+        let space = if index == 0 { 1 } else { 0 };
+        let new_prefix = start + word.len() + space;
+        if new_prefix + (ed.len - end) > LINE_MAX {
+            return;
+        }
+        ed.line.copy_within(end..ed.len, new_prefix);
+        ed.line[start..start + word.len()].copy_from_slice(word);
+        if space == 1 {
+            ed.line[start + word.len()] = b' ';
+        }
+        ed.len = new_prefix + (ed.len - end);
+        ed.pos = new_prefix;
+        if total == 1 {
+            ed.redraw();
+            return;
+        }
+    }
+
+    // 多个候选：列出来，再重画提示符和当前行
+    sys::cursor(false);
+    print(b"\r\n");
+    for i in 0..total {
+        if i > 0 {
+            print(b"  ");
+        }
+        print(&cand[i][..lens[i]]);
+    }
+    print(b"\r\n");
+    ed.shown = 0;
+    ed.redraw();
 }
 
 fn trim(mut s: &[u8]) -> &[u8] {

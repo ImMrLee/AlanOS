@@ -1,5 +1,122 @@
 # 更新日志
 
+## 未发布
+
+### 新增：命令行编辑
+
+- framebuffer 闪烁光标，1 Hz 周期（0.5 秒亮 / 0.5 秒灭）
+- `←` / `→` 移动光标，支持在行中间插入和退格
+- `↑` / `↓` 浏览最近 8 条命令，重复命令自动去重
+- `Tab` 补全命令名；`run` / `bg` / `exec` 后补全程序名
+- `ls` / `cat` / `rm` / `touch` / `mkdir` / `edit` 后按 ramfs 目录内容补全路径
+- 多候选时列出建议，唯一候选直接补全
+- 每行最多 64 字符，避免在 80 列控制台上折行
+- 新系统调用：`cursor(16)`、`cursor_col(17)`
+- PS/2 驱动支持 `0xE0` 扩展键（方向键），方向键编码为 `0x80..=0x83`
+
+### 新增：图形与 osconf
+
+- 新系统调用：`gfx(18)`（填充 / 文字 / 单色位图）、`header(19)`（shell / Settings / Text Editor）
+- 颜色统一用 `0xRRGGBB`，内核按 GOP pixel format 转换
+- 新用户程序 `osconf`：全屏 Settings 页面
+  - 居中方框、8x12 像素问号、方框下方 `testing`
+  - 顶部标题栏从 `shell` 切换为 `Settings (Developing)`
+  - `Ctrl+C` 退出并恢复 shell 界面
+- 键盘驱动识别 `Ctrl+C`（ASCII `0x03`），shell 用它取消当前输入
+
+### 新增：Snake 和 Mines
+
+- Snake：16/20/24/30 正方形场景、Slow/Normal/Fast 速度、吃食物加分、撞墙/撞自己结束、P 暂停、R 重开
+- Mines：Beginner 9x9/10、Intermediate 16x16/40、Expert 30x16/99；首次翻开避开 3x3；空白自动展开；Space 翻开、F 插旗
+- 新系统调用：`read_nb(31)`、`sleep_ticks(32)`、`ticks(33)`
+- 2048/Snake 使用动态棋盘，Snake 用非阻塞输入和 tick 睡眠维持实时循环
+
+### 新增：Games 启动器
+
+- 新用户程序 `games`，顶部标题 `Games (Beta)`
+- 主页与 Settings 同风格：三个图标方框 + 下方名称
+- 入口：Snake（方块蛇）、2048（数字方块）、Mines（像素地雷）
+- `C` 进入当前游戏的配置页
+- Snake 配置：速度、场景尺寸 16/20/24/30 正方形
+- 2048 配置：4x4 到 10x10，已实现可玩
+- Mines 配置：Beginner 9x9/10、Intermediate 16x16/40、Expert 30x16/99
+- 2048 支持方向键/WASD、R 重开、分数、Game Over
+- Snake 和 Mines 也已实现
+
+### 新增：Settings 时区设置
+
+- System 页新增 UTC offset，范围 -12..=14
+- 所有可修改项的值左右增加箭头提示（Theme / Cursor blink / Console font / UTC offset）
+- 左右方向键按整小时调整，修改后时钟立即重算
+- 支持跨日/跨月/跨年，使用公历日期换算
+- 新系统调用：`tz_get(29)`、`tz_set(30)`
+
+### 新增：常驻 RTC 时钟
+
+- 新增 `src/rtc.rs`，通过 CMOS 端口 0x70/0x71 读取实时时钟
+- 标题栏右上角常驻显示 `yyyy-mm-dd hh-mm-ss`
+- 定时器每 0.5 秒检查一次，秒变化时只重画右上角
+- 支持 BCD/二进制、12/24 小时制，century 无效时回退 20xx
+- shell、Settings、editor 页面均可见
+
+### 改进：ls 区分文件和目录
+
+- 新系统调用 `stat(28)`，返回是否目录和文件大小
+- `ls` 对每个条目调用 `stat`，目录名后加 `/` 并用主题强调色显示
+- 文件保持普通前景色
+
+### 新增：Settings 控制面板
+
+- `osconf` 主页改成三个图标方框（System/Display/Power），Enter 进入对应页面，Esc 返回主页
+- 图标全部用像素位图/矩形绘制：System 圆圈+i，Display 小屏幕，Power 电源符号
+- `osconf` 分为三组设置：System / Display / Power
+- System：版本号、像素格式
+- Display：
+  - 四套全局主题 Teal / Amber / Blue / Mono
+  - 光标闪烁周期 0.5 / 1 / 2 / 4 秒
+  - 控制台字号 2x / 3x / 4x
+- Power：Reboot / Power off，均带 Yes/No 确认框
+- 新系统调用：`theme_get(22)`、`theme_set(23)`、`blink_set(24)`、`blink_get(25)`、`console_scale_set(26)`、`console_scale_get(27)`
+- `edit` 从全局主题取色，主题切换后重新打开即生效
+- shell 行宽随控制台字号自动调整
+
+### 新增：文本编辑器 edit
+
+- 新用户程序 `edit`，默认编辑 `/edit.txt`，支持 `edit <path>` 指定文件
+- 新系统调用：`setarg(20)`、`getarg(21)`，每个进程带 128 字节参数缓冲区
+- 顶部标题栏 `Text Editor (Developing)`，显示文件路径
+- 底部提示 `Ctrl+S Save And Exit`、`Ctrl+C Exit Without Saving`
+- 支持字符输入、回车、退格、左右移动、上下行移动、行尾硬换行
+- `Ctrl+S` 保存到 ramfs 并退出，失败时显示 `SAVE FAILED`
+- `Ctrl+C` 不保存退出
+- 缓冲区 2 KiB，超出部分截断
+
+### 验证
+
+- 光标以 1 秒周期亮灭
+- `ver` + 两次 `←` + `x` → `vxer`，`→` + `y` → `vxeyr`
+- `abc` + `←` + `Backspace` → `ac`
+- `↑`/`↓` 在历史命令之间切换，回车可重新执行
+- `osconf` 切换主题后 shell 和 edit 的配色同步变化
+- `osconf` 调到 3x 字号后，shell 字符明显变大
+- `osconf` 的光标周期设为 4 秒后，实测约 2 秒亮、2 秒灭
+- Reboot / Power off 确认框选择 Yes 后 QEMU 正常退出
+- `ls` 中目录显示为 `d/` 并高亮，文件为普通颜色
+- 标题栏时钟每秒更新；Settings 和 edit 中仍然常驻
+- Settings 设为 `UTC+8` 后，时钟从 `2026-12-13 16:49` 变为 `2026-12-14 00:49`
+- `games` 三个入口均可玩；2048 可切换 6x6/10x10 并合并、加分、重开
+- Snake 可转向、暂停、重开；30x30 场景正常显示
+- Mines 首次翻开安全，空白展开、插旗、剩余雷数正常；Expert 30x16 正常渲染
+- `edit` 输入两行文本，`Ctrl+S` 后 `cat /edit.txt` 能看到内容
+- `edit notes.txt` / `edit /a.txt` 分别保存到对应文件
+- `he` + Tab 列出 `help heap`，`hel` + Tab 补成 `help`
+- `run ` + Tab 列出所有程序，`run he` + Tab 补成 `run hello`
+- `cat /` + Tab 列出根目录，`cat /a` + Tab 补成 `/a.txt`
+- `cat /d/` + Tab 补成 `/d/f`，`cat rea` + Tab 补成 `readme.txt`
+- 再次 `edit` 能载入刚才保存的内容，`Ctrl+C` 不保存退出
+
+---
+
 ## 0.0.3-alpha — 2026-11-30
 
 这一版把单进程 shell 扩展成了**多进程系统**：每进程独立地址空间和内核栈，

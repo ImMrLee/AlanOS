@@ -11,6 +11,8 @@ mod sched;
 mod console;
 mod keyboard;
 mod ramfs;
+mod rtc;
+mod theme;
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
@@ -47,6 +49,18 @@ static PROGRAMS: &[Program] = &[
         name: b"spin",
         elf: include_bytes!("../user/target/x86_64-unknown-none/release/spin"),
     },
+    Program {
+        name: b"osconf",
+        elf: include_bytes!("../user/target/x86_64-unknown-none/release/osconf"),
+    },
+    Program {
+        name: b"edit",
+        elf: include_bytes!("../user/target/x86_64-unknown-none/release/edit"),
+    },
+    Program {
+        name: b"games",
+        elf: include_bytes!("../user/target/x86_64-unknown-none/release/games"),
+    },
 ];
 
 fn program_elf(name: &[u8]) -> Option<&'static [u8]> {
@@ -81,6 +95,8 @@ pub(crate) struct FbInfo {
     pub(crate) red: u32,
     pub(crate) white: u32,
     pub(crate) bg: u32,
+    pub(crate) format: u32,
+    pub(crate) masks: [u32; 4],
 }
 
 static mut FB_INFO: FbInfo = FbInfo {
@@ -93,6 +109,8 @@ static mut FB_INFO: FbInfo = FbInfo {
     red: 0,
     white: 0,
     bg: 0,
+    format: 0,
+    masks: [0; 4],
 };
 
 pub(crate) fn fb_info() -> *mut FbInfo {
@@ -346,6 +364,8 @@ unsafe fn run(image: EfiHandle, st: *mut EfiSystemTable) -> ! {
         (*fi).red = pack(220, 0, 0);
         (*fi).white = pack(255, 255, 255);
         (*fi).bg = pack(12, 12, 12);
+        (*fi).format = fmt;
+        (*fi).masks = masks;
 
         // ---- 2. M1 动画：绿 -> 蓝 -> 彩条 ----
         // 默认保留动画；加 `--features fast-boot` 编译或 2K+ 大屏时跳过
@@ -605,6 +625,9 @@ unsafe fn run(image: EfiHandle, st: *mut EfiSystemTable) -> ! {
         (*ki).pixel_format = fmt;
         (*ki).pat = wc;
         (*ki).la57 = la57;
+
+        // 实时时钟：先读一次，控制台初始化时就能画出右上角时间
+        rtc::init();
 
         // 控制台必须在进用户态之前初始化，用户程序的 write 才能直接输出
         console::init();
@@ -1318,6 +1341,8 @@ pub(crate) struct SysInfo {
     lapic_hz: u64,
     tick_hz: u64,
     ticks: u64,
+    console_cols: u64,
+    console_scale: u64,
 }
 
 fn sysinfo_fill() -> SysInfo {
@@ -1340,6 +1365,78 @@ fn sysinfo_fill() -> SysInfo {
         lapic_hz: sched::lapic_freq(),
         tick_hz: sched::tick_hz(),
         ticks: sched::ticks(),
+        console_cols: console::cols() as u64,
+        console_scale: console::font_scale() as u64,
+    }
+}
+
+/// 用户态发来的绘图命令，必须和 `user/src/sys.rs` 的 `GfxCmd` 完全一致
+#[repr(C)]
+struct GfxCmd {
+    op: u32, // 0 = 填充矩形，1 = 文字，2 = 单色位图
+    x: i32,
+    y: i32,
+    w: u32,
+    h: u32,
+    scale: u32,
+    fg: u32, // 0xRRGGBB
+    bg: u32, // 0xRRGGBB
+    ptr: u64,
+    len: u64,
+}
+
+/// 文件信息，必须和 `user/src/sys.rs` 的 `Stat` 完全一致
+#[repr(C)]
+struct Stat {
+    kind: u32, // 0 = 文件，1 = 目录
+    _pad: u32,
+    size: u64,
+}
+
+fn pack_rgb(rgb: u32) -> u32 {
+    let fi = unsafe { &*fb_info() };
+    pack_pixel(
+        fi.format,
+        &fi.masks,
+        ((rgb >> 16) & 0xFF) as u8,
+        ((rgb >> 8) & 0xFF) as u8,
+        (rgb & 0xFF) as u8,
+    )
+}
+
+fn gfx_fill_rect(x: i32, y: i32, w: u32, h: u32, color: u32) {
+    let fi = unsafe { &*fb_info() };
+    let x0 = (x as i64).clamp(0, fi.width as i64) as usize;
+    let y0 = (y as i64).clamp(0, fi.height as i64) as usize;
+    let x1 = ((x as i64) + w as i64).clamp(0, fi.width as i64) as usize;
+    let y1 = ((y as i64) + h as i64).clamp(0, fi.height as i64) as usize;
+    if x1 > x0 && y1 > y0 {
+        fill_rect(fi.base, fi.stride, x0, y0, x1 - x0, y1 - y0, color);
+    }
+}
+
+/// 单色位图：每行 `(w + 7) / 8` 字节，最高位是最左像素
+fn gfx_bitmap(cmd: &GfxCmd, data: &[u8]) {
+    let w = (cmd.w as usize).min(128);
+    let h = (cmd.h as usize).min(128);
+    let rb = (w + 7) / 8;
+    if w == 0 || h == 0 || data.len() < rb * h {
+        return;
+    }
+    let scale = cmd.scale.clamp(1, 8) as i32;
+    let fg = pack_rgb(cmd.fg);
+    let bg = pack_rgb(cmd.bg);
+    for row in 0..h {
+        for col in 0..w {
+            let on = data[row * rb + col / 8] & (0x80 >> (col % 8)) != 0;
+            gfx_fill_rect(
+                cmd.x + col as i32 * scale,
+                cmd.y + row as i32 * scale,
+                scale as u32,
+                scale as u32,
+                if on { fg } else { bg },
+            );
+        }
     }
 }
 
@@ -1388,12 +1485,12 @@ pub extern "efiapi" fn syscall_dispatch(sysno: u64, arg0: u64, arg1: u64, arg2: 
             match arg0 {
                 1 => console::write(buf),
                 2 => {
-                    console::set_fg(unsafe { (*fb_info()).red });
+                    console::set_fg(theme::current().error);
                     console::write(buf);
                     console::reset_fg();
                 }
                 3 => {
-                    console::set_fg(unsafe { (*fb_info()).green });
+                    console::set_fg(theme::current().accent);
                     console::write(buf);
                     console::reset_fg();
                 }
@@ -1574,6 +1671,209 @@ pub extern "efiapi" fn syscall_dispatch(sysno: u64, arg0: u64, arg1: u64, arg2: 
         15 => {
             sched::ps();
             0
+        }
+
+        // cursor(enable)：开关闪烁光标
+        16 => {
+            console::cursor_enable(arg0 != 0);
+            0
+        }
+
+        // cursor_col(col)：把光标移到当前行指定列
+        17 => {
+            console::set_cursor_col(arg0 as usize);
+            0
+        }
+
+        // gfx(cmd, len)：用户态绘图（填充 / 文字 / 单色位图）
+        18 => {
+            let size = core::mem::size_of::<GfxCmd>() as u64;
+            if arg1 < size {
+                return u64::MAX;
+            }
+            if user_slice(arg0, size).is_none() {
+                return u64::MAX;
+            }
+            let cmd = unsafe { core::ptr::read_unaligned(arg0 as *const GfxCmd) };
+            match cmd.op {
+                0 => gfx_fill_rect(cmd.x, cmd.y, cmd.w, cmd.h, pack_rgb(cmd.fg)),
+                1 => {
+                    let s = match user_path(cmd.ptr, cmd.len) {
+                        Some(s) => s,
+                        None => return u64::MAX,
+                    };
+                    let fi = unsafe { &*fb_info() };
+                    draw_text(
+                        fi.base,
+                        fi.stride,
+                        fi.width,
+                        fi.height,
+                        cmd.x.max(0) as usize,
+                        cmd.y.max(0) as usize,
+                        s,
+                        pack_rgb(cmd.fg),
+                        pack_rgb(cmd.bg),
+                        cmd.scale.clamp(1, 4) as usize,
+                    );
+                }
+                2 => {
+                    let data = match user_path(cmd.ptr, cmd.len) {
+                        Some(d) => d,
+                        None => return u64::MAX,
+                    };
+                    gfx_bitmap(&cmd, data);
+                }
+                _ => return u64::MAX,
+            }
+            0
+        }
+
+        // header(mode)：0 = shell，1 = Settings，2 = Text Editor，3 = Games
+        19 => {
+            console::set_header(arg0 as u32);
+            0
+        }
+
+        // setarg(path, len)：设置下一个 spawn 进程的参数
+        20 => {
+            let path = match user_path(arg0, arg1) {
+                Some(p) => p,
+                None => return u64::MAX,
+            };
+            if sched::set_arg(path) {
+                0
+            } else {
+                u64::MAX
+            }
+        }
+
+        // getarg(buf, len) -> 参数长度
+        21 => {
+            let buf = match user_slice(arg0, arg1) {
+                Some(b) => b,
+                None => return u64::MAX,
+            };
+            sched::get_arg(buf) as u64
+        }
+
+        // theme_get(buf, len) -> 当前主题编号，同时拷贝 Theme 结构
+        22 => {
+            let buf = match user_slice(arg0, arg1) {
+                Some(b) => b,
+                None => return u64::MAX,
+            };
+            let th = theme::current();
+            let bytes = unsafe {
+                core::slice::from_raw_parts(&th as *const theme::Theme as *const u8, core::mem::size_of::<theme::Theme>())
+            };
+            if buf.len() < bytes.len() {
+                return u64::MAX;
+            }
+            buf[..bytes.len()].copy_from_slice(bytes);
+            theme::index() as u64
+        }
+
+        // theme_set(index) -> 0 / u64::MAX
+        23 => {
+            if theme::set(arg0 as usize) {
+                0
+            } else {
+                u64::MAX
+            }
+        }
+
+        // blink_set(ticks)
+        24 => {
+            console::set_blink_period(arg0 as u32);
+            0
+        }
+
+        // blink_get() -> ticks
+        25 => console::blink_period() as u64,
+
+        // console_scale_set(scale)
+        26 => {
+            console::set_font_scale(arg0 as usize);
+            0
+        }
+
+        // console_scale_get() -> scale
+        27 => console::font_scale() as u64,
+
+        // tz_get() -> 整小时 UTC 时差（有符号）
+        29 => rtc::offset() as i64 as u64,
+
+        // tz_set(hours) -> 0 / u64::MAX
+        30 => {
+            let hours = arg0 as i64 as i32;
+            if rtc::set_offset(hours) {
+                0
+            } else {
+                u64::MAX
+            }
+        }
+
+        // read_nb(fd, buf, len) -> 读到的字节数，0 表示当前没输入
+        31 => {
+            if arg0 != 0 {
+                return u64::MAX;
+            }
+            let buf = match user_slice(arg1, arg2) {
+                Some(b) => b,
+                None => return u64::MAX,
+            };
+            let mut n = 0usize;
+            while n < buf.len() {
+                match keyboard::poll() {
+                    Some(c) => {
+                        buf[n] = c;
+                        n += 1;
+                    }
+                    None => break,
+                }
+            }
+            n as u64
+        }
+
+        // sleep_ticks(n)：睡到当前 tick + n
+        32 => {
+            let start = sched::ticks();
+            let target = start.saturating_add(arg0);
+            while sched::ticks() < target {
+                unsafe { core::arch::asm!("sti; hlt; cli") };
+            }
+            0
+        }
+
+        // ticks() -> 当前定时器 tick
+        33 => sched::ticks(),
+
+        // stat(path, len, buf) -> 0 / u64::MAX
+        28 => {
+            let path = match user_path(arg0, arg1) {
+                Some(p) => p,
+                None => return u64::MAX,
+            };
+            let size = core::mem::size_of::<Stat>() as u64;
+            let buf = match user_slice(arg2, size) {
+                Some(b) => b,
+                None => return u64::MAX,
+            };
+            match ramfs::stat(path) {
+                Some((is_dir, file_size)) => {
+                    let st = Stat {
+                        kind: is_dir as u32,
+                        _pad: 0,
+                        size: file_size as u64,
+                    };
+                    let bytes = unsafe {
+                        core::slice::from_raw_parts(&st as *const Stat as *const u8, size as usize)
+                    };
+                    buf[..size as usize].copy_from_slice(bytes);
+                    0
+                }
+                None => u64::MAX,
+            }
         }
 
         _ => {

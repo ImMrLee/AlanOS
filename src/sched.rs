@@ -23,6 +23,7 @@ const LAPIC_BASE: u64 = 0xFEE0_0000;
 const TIMER_VECTOR: usize = 0x20;
 pub const MAX_PROCS: usize = 8;
 const KSTACK_PAGES: usize = 4; // 16 KiB
+pub const ARG_MAX: usize = 128;
 
 pub const ST_FREE: u8 = 0;
 pub const ST_READY: u8 = 1;
@@ -46,6 +47,8 @@ pub struct Process {
     pub user_rsp: u64,
     pub entry: u64,
     pub user_stack: u64,
+    pub arg_len: usize,
+    pub arg: [u8; ARG_MAX],
 }
 
 const PROC_EMPTY: Process = Process {
@@ -60,6 +63,8 @@ const PROC_EMPTY: Process = Process {
     user_rsp: 0,
     entry: 0,
     user_stack: 0,
+    arg_len: 0,
+    arg: [0; ARG_MAX],
 };
 
 struct Sched {
@@ -319,6 +324,8 @@ pub fn init_processes(kernel_root: u64) {
             user_rsp: 0,
             entry: idle_main as *const () as u64,
             user_stack: kstack_top,
+            arg_len: 0,
+            arg: [0; ARG_MAX],
         };
 
         crate::debug_puts("sched: idle stack=");
@@ -409,6 +416,8 @@ pub fn spawn(elf: &'static [u8]) -> Option<u64> {
         (*s).next_pid += 1;
         let parent_pid = (*s).procs[(*s).current].pid;
         let kstack_top = kstack + (KSTACK_PAGES * 4096) as u64;
+        let parent_arg = (*s).procs[(*s).current].arg;
+        let parent_arg_len = (*s).procs[(*s).current].arg_len;
 
         (*s).procs[idx] = Process {
             state: ST_READY,
@@ -422,6 +431,8 @@ pub fn spawn(elf: &'static [u8]) -> Option<u64> {
             user_rsp: user_stack,
             entry,
             user_stack,
+            arg_len: parent_arg_len,
+            arg: parent_arg,
         };
 
         crate::debug_puts("sched: spawn pid=");
@@ -482,6 +493,8 @@ pub extern "efiapi" fn schedule(saved_rsp: u64) -> u64 {
     let s = sched();
     unsafe {
         lapic_write(0xB0, 0); // EOI
+        crate::console::cursor_tick();
+        crate::rtc::tick();
 
         let cur = (*s).current;
         (*s).procs[cur].saved_rsp = saved_rsp;
@@ -596,6 +609,32 @@ pub fn exec(elf: &'static [u8]) -> u64 {
         crate::debug_hex(entry);
         crate::debug_puts("\r\n");
         enter_user(entry, user_stack);
+    }
+}
+
+/// 把一段字符串存进当前进程的参数缓冲区
+pub fn set_arg(s: &[u8]) -> bool {
+    let st = sched();
+    unsafe {
+        if s.len() > ARG_MAX {
+            return false;
+        }
+        let cur = (*st).current;
+        let p = &mut (*st).procs[cur];
+        p.arg[..s.len()].copy_from_slice(s);
+        p.arg_len = s.len();
+    }
+    true
+}
+
+/// 读取当前进程的参数，返回实际写入的字节数
+pub fn get_arg(buf: &mut [u8]) -> usize {
+    let st = sched();
+    unsafe {
+        let p = &(*st).procs[(*st).current];
+        let n = core::cmp::min(p.arg_len, buf.len());
+        buf[..n].copy_from_slice(&p.arg[..n]);
+        n
     }
 }
 

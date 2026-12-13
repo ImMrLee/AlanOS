@@ -29,6 +29,49 @@ pub const SYS_EXEC: u64 = 12;
 pub const SYS_WAIT: u64 = 13;
 pub const SYS_GETPID: u64 = 14;
 pub const SYS_PS: u64 = 15;
+pub const SYS_CURSOR: u64 = 16;
+pub const SYS_CURSOR_COL: u64 = 17;
+pub const SYS_GFX: u64 = 18;
+pub const SYS_HEADER: u64 = 19;
+pub const SYS_SETARG: u64 = 20;
+pub const SYS_GETARG: u64 = 21;
+pub const SYS_THEME_GET: u64 = 22;
+pub const SYS_THEME_SET: u64 = 23;
+pub const SYS_BLINK_SET: u64 = 24;
+pub const SYS_BLINK_GET: u64 = 25;
+pub const SYS_CONSOLE_SCALE_SET: u64 = 26;
+pub const SYS_CONSOLE_SCALE_GET: u64 = 27;
+pub const SYS_STAT: u64 = 28;
+pub const SYS_TZ_GET: u64 = 29;
+pub const SYS_TZ_SET: u64 = 30;
+pub const SYS_READ_NB: u64 = 31;
+pub const SYS_SLEEP_TICKS: u64 = 32;
+pub const SYS_TICKS: u64 = 33;
+
+pub const GFX_FILL: u32 = 0;
+pub const GFX_TEXT: u32 = 1;
+pub const GFX_BITMAP: u32 = 2;
+
+/// 必须和内核 `src/main.rs` 的 `GfxCmd` 完全一致
+#[repr(C)]
+pub struct GfxCmd {
+    pub op: u32,
+    pub x: i32,
+    pub y: i32,
+    pub w: u32,
+    pub h: u32,
+    pub scale: u32,
+    pub fg: u32,
+    pub bg: u32,
+    pub ptr: u64,
+    pub len: u64,
+}
+
+/// 方向键在 read() 缓冲区里的编码
+pub const KEY_LEFT: u8 = 0x80;
+pub const KEY_RIGHT: u8 = 0x81;
+pub const KEY_UP: u8 = 0x82;
+pub const KEY_DOWN: u8 = 0x83;
 
 /// 文件 fd 从 4 开始，0..=3 是控制台和键盘
 pub const FD_FIRST: u64 = 4;
@@ -59,6 +102,8 @@ pub struct SysInfo {
     pub lapic_hz: u64,
     pub tick_hz: u64,
     pub ticks: u64,
+    pub console_cols: u64,
+    pub console_scale: u64,
 }
 
 impl SysInfo {
@@ -75,6 +120,8 @@ impl SysInfo {
         lapic_hz: 0,
         tick_hz: 0,
         ticks: 0,
+        console_cols: 0,
+        console_scale: 0,
     };
 }
 
@@ -163,6 +210,124 @@ pub fn mkdir(path: &[u8]) -> u64 {
     unsafe { syscall3(SYS_MKDIR, path.as_ptr() as u64, path.len() as u64, 0) }
 }
 
+// ---------------- 实时输入 / 时间 ----------------
+
+/// 非阻塞读；当前没有输入时返回 0
+pub fn read_nb(fd: u64, buf: &mut [u8]) -> u64 {
+    unsafe { syscall3(SYS_READ_NB, fd, buf.as_mut_ptr() as u64, buf.len() as u64) }
+}
+
+/// 睡 n 个 10ms tick；期间定时器和其他进程继续运行
+pub fn sleep_ticks(n: u64) -> u64 {
+    unsafe { syscall3(SYS_SLEEP_TICKS, n, 0, 0) }
+}
+
+pub fn ticks() -> u64 {
+    unsafe { syscall3(SYS_TICKS, 0, 0, 0) }
+}
+
+// ---------------- 时区 ----------------
+
+/// 当前整小时 UTC 时差，例如 +8
+pub fn tz_get() -> i32 {
+    unsafe { syscall3(SYS_TZ_GET, 0, 0, 0) as i64 as i32 }
+}
+
+/// 设置整小时 UTC 时差，范围 -12..=14
+pub fn tz_set(hours: i32) -> u64 {
+    unsafe { syscall3(SYS_TZ_SET, hours as i64 as u64, 0, 0) }
+}
+
+// ---------------- 文件信息 ----------------
+
+/// 必须和内核 `src/main.rs` 的 `Stat` 完全一致
+#[repr(C)]
+pub struct Stat {
+    pub kind: u32,
+    pub _pad: u32,
+    pub size: u64,
+}
+
+pub const STAT_FILE: u32 = 0;
+pub const STAT_DIR: u32 = 1;
+
+impl Stat {
+    pub const ZERO: Stat = Stat {
+        kind: 0,
+        _pad: 0,
+        size: 0,
+    };
+}
+
+/// 取路径信息，成功返回 0
+pub fn stat(path: &[u8], out: &mut Stat) -> u64 {
+    unsafe {
+        syscall3(
+            SYS_STAT,
+            path.as_ptr() as u64,
+            path.len() as u64,
+            out as *mut Stat as u64,
+        )
+    }
+}
+
+// ---------------- 主题 / 控制台设置 ----------------
+
+/// 必须和内核 `src/theme.rs` 的 `Theme` 完全一致
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Theme {
+    pub bg: u32,
+    pub panel: u32,
+    pub fg: u32,
+    pub accent: u32,
+    pub dim: u32,
+    pub error: u32,
+}
+
+impl Theme {
+    pub const ZERO: Theme = Theme {
+        bg: 0,
+        panel: 0,
+        fg: 0,
+        accent: 0,
+        dim: 0,
+        error: 0,
+    };
+}
+
+/// 取当前主题，返回主题编号
+pub fn theme_get(th: &mut Theme) -> u64 {
+    unsafe {
+        syscall3(
+            SYS_THEME_GET,
+            th as *mut Theme as u64,
+            core::mem::size_of::<Theme>() as u64,
+            0,
+        )
+    }
+}
+
+pub fn theme_set(index: u64) -> u64 {
+    unsafe { syscall3(SYS_THEME_SET, index, 0, 0) }
+}
+
+pub fn blink_set(ticks: u64) -> u64 {
+    unsafe { syscall3(SYS_BLINK_SET, ticks, 0, 0) }
+}
+
+pub fn blink_get() -> u64 {
+    unsafe { syscall3(SYS_BLINK_GET, 0, 0, 0) }
+}
+
+pub fn console_scale_set(scale: u64) -> u64 {
+    unsafe { syscall3(SYS_CONSOLE_SCALE_SET, scale, 0, 0) }
+}
+
+pub fn console_scale_get() -> u64 {
+    unsafe { syscall3(SYS_CONSOLE_SCALE_GET, 0, 0, 0) }
+}
+
 // ---------------- 进程 ----------------
 
 /// 启动一个内核内嵌的程序，返回新进程 pid
@@ -187,6 +352,95 @@ pub fn getpid() -> u64 {
 /// 让内核打印进程表
 pub fn ps() {
     unsafe { syscall3(SYS_PS, 0, 0, 0) };
+}
+
+// ---------------- 控制台光标 ----------------
+
+pub fn cursor(on: bool) {
+    unsafe { syscall3(SYS_CURSOR, on as u64, 0, 0) };
+}
+
+pub fn cursor_col(col: u64) {
+    unsafe { syscall3(SYS_CURSOR_COL, col, 0, 0) };
+}
+
+// ---------------- 用户态绘图 ----------------
+
+fn gfx(cmd: &GfxCmd) -> u64 {
+    unsafe {
+        syscall3(
+            SYS_GFX,
+            cmd as *const GfxCmd as u64,
+            core::mem::size_of::<GfxCmd>() as u64,
+            0,
+        )
+    }
+}
+
+pub fn fill_rect(x: i32, y: i32, w: u32, h: u32, rgb: u32) {
+    let cmd = GfxCmd {
+        op: GFX_FILL,
+        x,
+        y,
+        w,
+        h,
+        scale: 1,
+        fg: rgb & 0xFF_FFFF,
+        bg: 0,
+        ptr: 0,
+        len: 0,
+    };
+    gfx(&cmd);
+}
+
+pub fn text(x: i32, y: i32, scale: u32, fg: u32, bg: u32, s: &[u8]) {
+    let cmd = GfxCmd {
+        op: GFX_TEXT,
+        x,
+        y,
+        w: 0,
+        h: 0,
+        scale,
+        fg: fg & 0xFF_FFFF,
+        bg: bg & 0xFF_FFFF,
+        ptr: s.as_ptr() as u64,
+        len: s.len() as u64,
+    };
+    gfx(&cmd);
+}
+
+/// bits 每行 `(w + 7) / 8` 字节，最高位是最左像素
+pub fn bitmap(x: i32, y: i32, w: u32, h: u32, scale: u32, fg: u32, bg: u32, bits: &[u8]) {
+    let cmd = GfxCmd {
+        op: GFX_BITMAP,
+        x,
+        y,
+        w,
+        h,
+        scale,
+        fg: fg & 0xFF_FFFF,
+        bg: bg & 0xFF_FFFF,
+        ptr: bits.as_ptr() as u64,
+        len: bits.len() as u64,
+    };
+    gfx(&cmd);
+}
+
+/// 顶部标题栏：0 = shell，1 = Settings，2 = Text Editor，3 = Games
+pub fn header(mode: u32) {
+    unsafe { syscall3(SYS_HEADER, mode as u64, 0, 0) };
+}
+
+// ---------------- 进程参数 ----------------
+
+/// 给随后 spawn 的子进程设置一个参数字符串
+pub fn set_arg(s: &[u8]) -> u64 {
+    unsafe { syscall3(SYS_SETARG, s.as_ptr() as u64, s.len() as u64, 0) }
+}
+
+/// 读取当前进程的参数，返回字节数（0 表示没有参数）
+pub fn get_arg(buf: &mut [u8]) -> u64 {
+    unsafe { syscall3(SYS_GETARG, buf.as_mut_ptr() as u64, buf.len() as u64, 0) }
 }
 
 // ---------------- 输出小工具 ----------------

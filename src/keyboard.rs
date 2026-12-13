@@ -2,7 +2,15 @@
 
 #![allow(unsafe_op_in_unsafe_fn)]
 
+/// 方向键用 0x80..=0x83 表示，避免和 ASCII 冲突
+pub const KEY_LEFT: u8 = 0x80;
+pub const KEY_RIGHT: u8 = 0x81;
+pub const KEY_UP: u8 = 0x82;
+pub const KEY_DOWN: u8 = 0x83;
+
 static mut SHIFT: bool = false;
+static mut CTRL: bool = false;
+static mut EXT: bool = false;
 
 unsafe fn inb(port: u16) -> u8 {
     let v: u8;
@@ -90,23 +98,58 @@ pub fn poll() -> Option<u8> {
         }
         let sc = inb(0x60);
 
+        // 扩展键前缀：方向键等
+        if sc == 0xE0 {
+            EXT = true;
+            return None;
+        }
         if sc & 0x80 != 0 {
             if sc == 0xAA || sc == 0xB6 {
                 SHIFT = false;
             }
+            if sc == 0x9D {
+                CTRL = false;
+            }
+            EXT = false;
             return None;
         }
 
+        if EXT {
+            EXT = false;
+            return match sc {
+                0x1D => {
+                    CTRL = true;
+                    None
+                }
+                0x4B => Some(KEY_LEFT),
+                0x4D => Some(KEY_RIGHT),
+                0x48 => Some(KEY_UP),
+                0x50 => Some(KEY_DOWN),
+                _ => None,
+            };
+        }
+
         match sc {
+            0x1D => {
+                CTRL = true;
+                None
+            }
             0x2A | 0x36 => {
                 SHIFT = true;
                 None
             }
+            0x01 => Some(0x1b),
             0x1C => Some(b'\n'),
+            0x0F => Some(b'\t'),
             0x0E => Some(8),
             0x39 => Some(b' '),
             _ => {
                 let c = map(sc)?;
+                if CTRL {
+                    if c.is_ascii_alphabetic() {
+                        return Some(c.to_ascii_lowercase() - b'a' + 1);
+                    }
+                }
                 Some(if SHIFT { shift(c) } else { c })
             }
         }
