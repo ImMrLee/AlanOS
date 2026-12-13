@@ -1,5 +1,7 @@
 # AlanOS
 
+[![CI](https://github.com/ImMrLee/AlanOS/actions/workflows/ci.yml/badge.svg)](https://github.com/ImMrLee/AlanOS/actions/workflows/ci.yml)
+
 AlanOS 是一个用 Rust 从零编写的 x86_64 业余操作系统。
 
 它不依赖 GRUB 或其他引导器，而是直接作为一个 UEFI 应用被固件加载。
@@ -105,6 +107,32 @@ touch <path>          创建空文件
 mkdir <path>          创建目录
 rm <path>             删除文件或空目录
 ```
+
+## 自动构建与发布
+
+GitHub Actions 工作流：`.github/workflows/ci.yml`
+
+- 每次 push 到 `main`、PR 或手动触发：编译用户程序和内核，上传
+  `alanos.efi`、`alanos-esp.img` 和 `SHA256SUMS` 作为 artifact
+- 推送 `v*` tag：额外创建 GitHub Release 并附上同样的文件
+- 发布前会校验 tag 与 `Cargo.toml` 版本一致
+
+打 tag 发布：
+
+```bash
+git tag v0.0.3-alpha
+git push origin v0.0.3-alpha
+```
+
+`alanos-esp.img` 是 64 MiB 的 MBR + FAT32 ESP 镜像，可以直接写入 U 盘：
+
+```bash
+sudo dd if=alanos-esp.img of=/dev/sdX bs=4M status=progress conv=fsync
+```
+
+如果 Release 创建失败，检查仓库的
+Settings → Actions → General → Workflow permissions，
+选择 "Read and write permissions"。
 
 ## 构建/使用
 日常测试可以在qemu进行

@@ -1,0 +1,112 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build UEFI image
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-uefi,x86_64-unknown-none
+
+      - name: Build user programs and kernel
+        run: ./scripts/build.sh
+
+      - name: Package EFI and bootable ESP image
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq dosfstools mtools
+
+          mkdir -p dist
+          EFI=target/x86_64-unknown-uefi/release/alanos.efi
+          cp "$EFI" dist/alanos.efi
+
+          # 64 MiB MBR + FAT32 ESP：dd 到 U 盘后固件能按普通磁盘引导
+          IMG=dist/alanos-esp.img
+          dd if=/dev/zero of="$IMG" bs=1M count=64 status=none
+          printf 'label: dos\n,,c,*\n' | sfdisk -q "$IMG"
+          mkfs.vfat -F 32 -n ALANOS --offset 2048 "$IMG"
+          mmd -i "$IMG@@1M" ::/EFI ::/EFI/BOOT
+          mcopy -i "$IMG@@1M" dist/alanos.efi ::/EFI/BOOT/BOOTX64.EFI
+
+          cd dist
+          sha256sum alanos.efi alanos-esp.img > SHA256SUMS
+          ls -l
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: alanos-${{ github.sha }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 30
+
+  release:
+    name: Publish GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check tag matches Cargo.toml version
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME#v}"
+          VER="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n1)"
+          echo "tag=$TAG version=$VER"
+          if [ "$TAG" != "$VER" ]; then
+            echo "::error::tag v$TAG does not match Cargo.toml version $VER"
+            exit 1
+          fi
+
+      - name: Download artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: alanos-${{ github.sha }}
+          path: dist
+
+      - name: Create or update release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          NOTES="$(cat <<'EOF'
+          AlanOS UEFI 镜像。
+
+          - `alanos.efi`：UEFI 应用，放到 `\EFI\BOOT\BOOTX64.EFI`
+          - `alanos-esp.img`：64 MiB MBR + FAT32 ESP 镜像，可直接 dd 到 U 盘
+          - `SHA256SUMS`：校验和
+          EOF
+          )"
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" dist/* --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" dist/* \
+              --title "AlanOS $GITHUB_REF_NAME" \
+              --notes "$NOTES"
+          fi
