@@ -10,6 +10,7 @@ TIMEOUT=${TIMEOUT:-150}
 QEMU=${QEMU:-qemu-system-x86_64}
 
 ./scripts/build.sh
+mkdir -p esp/EFI/BOOT
 cp target/x86_64-unknown-uefi/release/alanos.efi esp/EFI/BOOT/BOOTX64.EFI
 
 if [ -w /dev/kvm ]; then
