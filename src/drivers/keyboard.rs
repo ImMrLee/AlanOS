@@ -2,21 +2,13 @@
 
 #![allow(unsafe_op_in_unsafe_fn)]
 
-/// 方向键用 0x80..=0x83 表示，避免和 ASCII 冲突
-pub const KEY_LEFT: u8 = 0x80;
-pub const KEY_RIGHT: u8 = 0x81;
-pub const KEY_UP: u8 = 0x82;
-pub const KEY_DOWN: u8 = 0x83;
+pub use shared::{KEY_DOWN, KEY_LEFT, KEY_RIGHT, KEY_UP};
+
+use crate::arch::inb;
 
 static mut SHIFT: bool = false;
 static mut CTRL: bool = false;
 static mut EXT: bool = false;
-
-unsafe fn inb(port: u16) -> u8 {
-    let v: u8;
-    core::arch::asm!("in al, dx", in("dx") port, out("al") v);
-    v
-}
 
 fn map(sc: u8) -> Option<u8> {
     Some(match sc {
@@ -145,10 +137,8 @@ pub fn poll() -> Option<u8> {
             0x39 => Some(b' '),
             _ => {
                 let c = map(sc)?;
-                if CTRL {
-                    if c.is_ascii_alphabetic() {
-                        return Some(c.to_ascii_lowercase() - b'a' + 1);
-                    }
+                if CTRL && c.is_ascii_alphabetic() {
+                    return Some(c.to_ascii_lowercase() - b'a' + 1);
                 }
                 Some(if SHIFT { shift(c) } else { c })
             }

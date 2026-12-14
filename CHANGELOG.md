@@ -24,6 +24,48 @@
   - `Ctrl+C` 退出并恢复 shell 界面
 - 键盘驱动识别 `Ctrl+C`（ASCII `0x03`），shell 用它取消当前输入
 
+### 0.0.5 技术基础
+
+- 新增 `shared` crate：syscall 编号、`SysInfo`、`Theme`、`Stat`、`GfxCmd` 等 ABI 只维护一份
+- `main.rs` 拆出 `syscall/`（系统调用分发）、`gfx.rs`（绘图/字体）、`arch/`（GDT/IDT/TSS/异常/用户态切换）、`mm.rs`（页表/用户地址空间/ELF）
+- `arch/` 再拆成 `tables`、`entry`、`syscall`、`cpu` 四个子模块
+- `syscall/` 再按 `fs`、`proc`、`console`、`gfx`、`misc` 分类
+- `main.rs` 从 2293 行降到约 200 行，只保留模块装配、程序表、sysinfo 和日志
+- 启动流程拆到 `src/boot.rs`
+- 驱动拆到 `src/drivers/`，目前包含 keyboard、rtc、pci、virtio_blk
+- FAT32 文件系统挂载到 `/disk`，`ls`/`cat` 可直接访问磁盘文件
+- FAT32 支持写入：创建文件/目录、写入、截断、删除，更新 FAT 表和 FSInfo
+- virtio-blk 增加写扇区请求（VIRTIO_BLK_T_OUT）
+- 编辑器的 Ctrl+S、`echo >`、`touch`、`mkdir`、`rm` 可以直接操作 `/disk`
+- Files Manager 接上 VFS：目录浏览、文件大小、文本查看和滚动
+- `mm.rs` 再拆成 `mm/paging.rs`、`mm/user_space.rs`、`mm/elf.rs`
+- 新增 `src/arch/io.rs`：端口 I/O，keyboard/rtc/pci 共用
+- 新增 virtio-blk（modern virtio-pci）驱动：PCI 扫描、virtqueue、读扇区
+- 新增 FAT32 驱动：MBR/BPB、簇链、8.3 + VFAT 长文件名，挂载到 `/disk`
+- 新增 `scripts/smoke.sh`：构建 + QEMU 启动到 ring 3 并检查日志
+- 新增 `scripts/make-fat-image.sh`：生成带示例文件的 FAT32 测试磁盘
+- CI 增加 `lint`（fmt + clippy）和 `smoke`（普通启动 + FAT32 挂载）两个 job
+- 新增 `user/src/ui.rs`：统一面板、箭头、居中文字、底部提示和数字格式化
+- `osconf` / `games` / `files` / `edit` 去掉重复的 UI 绘制代码
+- 内核和用户态都改为引用 `shared`，删除重复结构体定义
+
+- VFS 抽象：`FileSystem` 后端接口 + 挂载表，ramfs 作为根文件系统
+- 每进程 fd 表（16 项）和 cwd
+- 新增系统调用：`chdir(34)`、`getcwd(35)`、`setargv(36)`、`getargv(37)`
+- shell 新增 `cd`、`pwd`；`ls` 和 Tab 路径补全按 cwd 解析
+- argv 改为 NUL 分隔多参数，`run/bg/exec/edit` 都会传递 argv
+- 新增 `args` 测试程序
+- 用户态异常隔离：只结束出错进程，父进程 wait 获得 `128 + vector`，shell 继续运行
+- 新增 `crash` 诊断程序：page / div / ud / gp 四种故障和交互菜单，退出码分别为 142 / 128 / 134 / 141
+- 文件描述符不再全局共享
+
+### 新增：Files Manager 空壳
+
+- 新用户程序 `files`，顶部标题 `Files Manager (Beta)`
+- 目前只有文件夹图标、Coming Soon 和退出提示
+- shell 命令 `files`，支持 Tab 补全
+- 文件浏览/操作逻辑待设计
+
 ### 新增：Snake 和 Mines
 
 - Snake：16/20/24/30 正方形场景、Slow/Normal/Fast 速度、吃食物加分、撞墙/撞自己结束、P 暂停、R 重开

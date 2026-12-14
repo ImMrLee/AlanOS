@@ -23,9 +23,38 @@ idle 线程。
 - CMOS RTC 实时时钟，常驻标题栏右上角
 - 多进程：每进程独立页表与内核栈，抢占式轮转调度
 - `spawn` / `exec` / `wait` / `exit` / `ps`
+- VFS 抽象、每进程 fd 表和 cwd、多参数 argv
+- 用户态异常隔离：只结束出错进程
 - 内存文件系统 ramfs（固定 inode 表 + 数据池）
 - LAPIC 定时器与轮转调度
 - PS/2 键盘、framebuffer 文本控制台
+- virtio-blk（modern virtio-pci）驱动：探测、virtqueue、读 512 字节扇区
+- FAT32 读写驱动：MBR 分区、VFAT 长文件名、簇分配，挂载到 `/disk`
+
+## 代码结构
+
+```
+shared/          内核和用户态共用的 ABI（syscall 编号、SysInfo、Theme、Stat、GfxCmd）
+src/main.rs      模块装配、程序表、sysinfo、日志
+src/boot.rs      GOP、页表、ExitBootServices、堆、ELF、首个进程
+src/arch/        GDT/IDT/TSS、syscall 入口、异常、用户态切换
+src/mm/           paging（内核页表）、user_space（每进程地址空间）、elf（加载/重定位）
+src/syscall/     系统调用分发、用户指针校验，按 fs/proc/console/gfx/misc 分类
+src/gfx.rs       framebuffer 绘图、字体、gfx 命令
+src/console.rs   framebuffer 文本控制台
+src/sched.rs     进程、调度、异常退出
+src/vfs.rs       VFS 接口、挂载和路径归一化
+src/fd.rs        每进程 fd 表
+src/ramfs.rs     ramfs 后端
+src/fat32.rs     FAT32 读写后端（MBR/BPB、簇链、长文件名、创建/写入/删除）
+src/drivers/     keyboard、rtc、pci、virtio_blk（后续 NVMe/USB）
+src/theme.rs     全局主题
+user/src/sys.rs  用户态 syscall 封装
+user/src/ui.rs   用户态共享 UI：面板、箭头、居中文字、底部提示
+user/src/bin/    各个用户程序
+```
+
+`shared` 是唯一的 ABI 来源，避免内核和用户态结构体不一致。
 
 ## 系统调用
 
@@ -53,7 +82,7 @@ idle 线程。
 | 16 | `cursor` | `enable` | 开关 1Hz 闪烁光标 |
 | 17 | `cursor_col` | `col` | 把光标移到当前行第 `col` 列 |
 | 18 | `gfx` | `cmd, len` | 用户态绘图：填充、文字、单色位图 |
-| 19 | `header` | `mode` | 顶部标题栏：0 = shell，1 = Settings，2 = Text Editor，3 = Games |
+| 19 | `header` | `mode` | 顶部标题栏：0 = shell，1 = Settings，2 = Text Editor，3 = Games，4 = Files |
 | 20 | `setarg` | `path, len` | 给随后 `spawn` 的进程设置参数（最长 128 字节） |
 | 21 | `getarg` | `buf, len` | 读取当前进程参数，返回长度 |
 | 22 | `theme_get` | `buf, len` | 拷贝当前主题，返回主题编号 |
@@ -68,6 +97,10 @@ idle 线程。
 | 31 | `read_nb` | `fd, buf, len` | 非阻塞读键盘，当前无输入返回 0 |
 | 32 | `sleep_ticks` | `ticks` | 睡到当前 tick + n（10ms/tick） |
 | 33 | `ticks` | — | 当前定时器 tick |
+| 34 | `chdir` | `path, len` | 修改当前目录 |
+| 35 | `getcwd` | `buf, len` | 读取当前目录，返回长度 |
+| 36 | `setargv` | `buf, len` | 设置 NUL 分隔的 argv |
+| 37 | `getargv` | `buf, len` | 读取 argv 原始内容 |
 
 `open` 的 flags 与常见系统一致：`O_RDONLY=0`、`O_WRONLY=1`、`O_RDWR=2`、
 `O_CREAT=0x40`、`O_TRUNC=0x200`、`O_APPEND=0x400`。
@@ -97,7 +130,10 @@ shell 等键盘时用 `sti; hlt` 睡眠，定时器中断把 CPU 切到 idle 线
 | `spin` | 每约 1.5 秒打印 pid 和 tick，5 轮后退出码 7 |
 | `osconf` | Settings 控制面板，主页三栏图标入口 |
 | `edit` | 文本编辑器，默认编辑 `/edit.txt` |
-| `games` | 游戏启动器（占位） |
+| `games` | 游戏启动器 |
+| `args` | 打印 argv，测试多参数 |
+| `crash` | 用户态故障演示程序 |
+| `files` | Files Manager 空壳 |
 
 shell 里的进程命令：
 
@@ -278,6 +314,20 @@ Esc             返回配置页
 - 翻开所有非雷格获胜，踩雷结束
 - 顶部显示剩余雷数
 
+## Files Manager
+
+`files` 是只读文件管理器：
+
+- 启动时优先打开 `/disk`，没有 FAT32 磁盘时退回 `/`
+- 顶部显示当前路径和条目数量
+- 目录排在文件前面，目录带 `/` 并高亮
+- 文件右侧显示字节数
+- `↑` / `↓` 选择，`Enter` 打开目录或文件
+- `Backspace` 返回上级目录
+- 文本文件在同一个窗口内查看，`↑` / `↓` 滚动，`←` / `→` 翻页
+- `Esc` / `Ctrl+C` 返回 shell
+- 只读：没有删除、重命名和写入
+
 ## 文本编辑器
 
 在 shell 里输入 `edit [path]` 进入：
@@ -303,20 +353,114 @@ edit /a.txt      编辑绝对路径 /a.txt
 
 限制：编辑缓冲区 2 KiB，超过部分会截断；路径最长 128 字节；ramfs 本身不持久化，重启后文件消失。
 
+## VFS 与进程文件表
+
+文件系统已经抽成 VFS 层：
+
+- `vfs::FileSystem` 后端接口，ramfs 和 FAT32 两个实现
+- 挂载表支持多个前缀：ramfs 挂 `/`，FAT32 挂 `/disk`
+- 路径相对进程 cwd 归一化，处理 `.`、`..` 和重复 `/`
+- 每个进程有独立的 16 项 fd 表和 cwd
+- `open/read/write/close/stat/unlink/mkdir` 都经过 VFS
+- shell 的 `ls`、Tab 路径补全也按 cwd 解析
+- 进程退出后 fd 表随进程回收
+
+argv 使用 NUL 分隔的原始缓冲区：
+
+```text
+run args one two three
+argv[0] = args
+argv[1] = one
+argv[2] = two
+argv[3] = three
+```
+
+`edit` 通过 argv[1] 获取文件名，不再依赖单参数接口。
+
+## 用户态异常隔离
+
+用户态异常不再红屏停机：
+
+- 异常处理检查 CS 的 RPL
+- 用户态缺页、非法指令等只结束当前进程
+- 父进程 `wait` 得到 `128 + vector` 的退出码
+- shell 和其他进程继续运行
+- 内核态异常仍然红屏停机
+
+`crash` 程序可以主动触发这些故障：
+
+```text
+crash              交互菜单
+crash page         缺页 -> 退出码 142
+crash div          除零 -> 退出码 128
+crash ud           非法指令 -> 退出码 134
+crash gp           用户态 hlt -> 退出码 141
+```
+
+每次 shell 都会打印：
+
+```text
+crash: pid 2 exited with 142, shell survived
+```
+
 ## 文件系统
 
 `ramfs` 是纯内存文件系统，不持久化：重启即清空。
 
 - 最多 32 个 inode，文件名最长 32 字节，单文件最大 8 KiB
 - 数据池 256 KiB，放在内核 `.bss`
-- 路径相对根目录，`/a/b` 与 `a/b` 等价
+- 路径相对进程 cwd，支持 `.`、`..` 和绝对路径
 - 目录用 `read(fd)` 每次返回一个子项名字，读完返回 0
 - 根目录预置 `/readme.txt`
+
+`/disk` 是 FAT32 读写挂载点，由 virtio-blk 磁盘上的第一个 FAT32 分区提供：
+
+- 读取 MBR 分区表（也兼容无分区表的 superfloppy）
+- 解析 FAT32 BPB、FAT 表和簇链
+- 支持 8.3 短文件名和 VFAT 长文件名，查找不区分大小写
+- 目录遍历、`stat`、文件读取
+- 写入、截断、创建文件、删除文件和 `mkdir`
+- 新建文件自动生成 LFN 目录项和唯一的 8.3 短名
+- 分配/释放簇时同步 FAT 表和 FSInfo 空闲计数
+- 已经打开的 fd 不会因为文件变大而失效
+
+测试镜像和启动：
+
+```bash
+./scripts/make-fat-image.sh /tmp/alanos-fat.img
+FAT_IMG=/tmp/alanos-fat.img ./scripts/smoke.sh
+
+# 手动启动时加：
+# -drive id=vd0,file=/tmp/alanos-fat.img,if=none,format=raw
+# -device virtio-blk-pci,drive=vd0,disable-legacy=on
+```
+
+进入系统后：
+
+```
+ls /
+ls /disk
+cat /disk/hello.txt
+cat /disk/docs/note.txt
+
+# 写入测试
+touch /disk/t.txt
+echo hello > /disk/a.txt
+mkdir /disk/d
+echo sub > /disk/d/b.txt
+rm /disk/a.txt
+rm /disk/d/b.txt
+rm /disk/d
+```
+
+FAT32 写入会直接修改磁盘镜像，QEMU 关闭后可以用 `mdir` / `mtype` 在宿主机检查。
 
 shell 里的文件命令：
 
 ```
-ls [path]             列出目录，目录带 / 并高亮
+ls [path]             列出目录，目录带 / 并高亮（默认当前目录）
+cd [path]             切换目录，默认根目录
+pwd                   显示当前目录
 cat <path>            显示文件
 echo <text> > <path>  覆盖写入文件（自动加换行）
 echo <text>           直接打印
@@ -329,8 +473,10 @@ rm <path>             删除文件或空目录
 
 GitHub Actions 工作流：`.github/workflows/ci.yml`
 
-- 每次 push 到 `main`、PR 或手动触发：编译用户程序和内核，上传
-  `alanos.efi`、`alanos-esp.img` 和 `SHA256SUMS` 作为 artifact
+- 每次 push 到 `main`、PR 或手动触发：
+  - `lint`：`cargo fmt --check` + `cargo clippy -D warnings`（内核和用户态）
+  - `smoke`：QEMU 启动到 ring 3，并额外用 virtio-blk + FAT32 镜像验证 `/disk` 挂载
+  - `build`：编译用户程序和内核，上传 `alanos.efi`、`alanos-esp.img` 和 `SHA256SUMS`
 - 推送 `v*` tag：额外创建 GitHub Release 并附上同样的文件
 - 发布前会校验 tag 与 `Cargo.toml` 版本一致
 
@@ -447,6 +593,7 @@ target/x86_64-unknown-uefi/release/alanos.efi
 ```bash
 cd <project_dir>
 ./scripts/build.sh                # 只构建（先 user 后内核）
+./scripts/smoke.sh               # QEMU 启动冒烟（构建 + 进 ring 3）
 ./scripts/run-qemu.sh            # Arch
 ./scripts/run-qemu_debian.sh     # Debian/Ubuntu
 ./scripts/run-qemu_opensuse.sh   # openSUSE

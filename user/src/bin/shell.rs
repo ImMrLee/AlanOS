@@ -4,11 +4,11 @@
 #![no_main]
 
 use user::sys;
-use user::sys::{print, print_dec, print_hex, read, sysinfo, SysInfo, STDIN, STDOUT_GREEN};
+use user::sys::{STDIN, STDOUT_GREEN, SysInfo, print, print_dec, print_hex, read, sysinfo};
 
 const LINE_MAX: usize = 64;
 const HIST_MAX: usize = 8;
-const PROMPT: &[u8] = b"alanos> ";
+const PROMPT: &[u8] = b"AlanOS> ";
 
 const HELP: &[u8] = br"commands:
   help               show this list
@@ -22,6 +22,8 @@ const HELP: &[u8] = br"commands:
   poweroff           power off the machine
 files:
   ls [path]          list a directory (dirs end with /)
+  cd [path]          change directory
+  pwd                print working directory
   cat <path>         print a file
   echo <text>        print text
   echo <text> > <p>  write text to a file
@@ -29,10 +31,10 @@ files:
   mkdir <path>       create a directory
   rm <path>          remove a file or empty dir
 processes:
-  run <name>         start a program and wait
-  bg <name>          start a program in the background
+  run <name> [args]  start a program and wait
+  bg <name> [args]   start a program in the background
   wait <pid>         wait for a child and show its exit code
-  exec <name>        replace this shell with a program
+  exec <name> [args] replace this shell with a program
   ps                 list processes
   pid                show this shell's pid
 programs:
@@ -40,6 +42,9 @@ programs:
   spin               heartbeat every ~1.5s, 5 times
   osconf             settings: system / display / power
   edit [path]        text editor (default /edit.txt)
+  args               print argv (run args a b)
+  crash [fault]      trigger a user fault (page/div/ud/gp)
+  files              file manager (placeholder)
   games              games launcher
 keys:
   left / right       move the cursor
@@ -134,10 +139,8 @@ pub extern "C" fn _start() -> ! {
                         ed.redraw();
                     }
                 }
-                0x20..=0x7e => {
-                    if ed.insert(c) {
-                        ed.redraw();
-                    }
+                0x20..=0x7e if ed.insert(c) => {
+                    ed.redraw();
                 }
                 _ => {}
             }
@@ -357,6 +360,8 @@ fn execute(line: &[u8], info: &SysInfo) {
         b"touch" => cmd_touch(rest),
         b"mkdir" => cmd_mkdir(rest),
         b"rm" => cmd_rm(rest),
+        b"cd" => cmd_cd(rest),
+        b"pwd" => cmd_pwd(),
         b"run" => cmd_run(rest),
         b"bg" => cmd_bg(rest),
         b"wait" => cmd_wait(rest),
@@ -370,6 +375,8 @@ fn execute(line: &[u8], info: &SysInfo) {
         b"osconf" => cmd_osconf(),
         b"edit" => cmd_edit(rest),
         b"games" => cmd_games(),
+        b"crash" => cmd_crash(rest),
+        b"files" => cmd_files(),
         other => {
             sys::write(sys::STDERR, b"unknown: ");
             sys::write(sys::STDERR, other);
@@ -388,7 +395,7 @@ fn split_cmd(line: &[u8]) -> (&[u8], &[u8]) {
 }
 
 fn cmd_ls(path: &[u8]) {
-    let path: &[u8] = if path.is_empty() { b"/" } else { path };
+    let path: &[u8] = if path.is_empty() { b"." } else { path };
     let fd = sys::open(path, sys::O_RDONLY);
     if fd == u64::MAX {
         err(b"ls: not found: ", path);
@@ -550,7 +557,16 @@ fn err(msg: &[u8], arg: &[u8]) {
     print(b"\r\n");
 }
 
-fn cmd_run(name: &[u8]) {
+fn cmd_run(rest: &[u8]) {
+    let (name, args) = split_cmd(rest);
+    if name.is_empty() {
+        err(b"run: need a program name\r\n", b"");
+        return;
+    }
+    if !install_argv(name, args) {
+        err(b"run: arguments too long\r\n", b"");
+        return;
+    }
     let pid = spawn(name);
     if pid == u64::MAX {
         return;
@@ -570,7 +586,16 @@ fn cmd_run(name: &[u8]) {
     print(b"\r\n");
 }
 
-fn cmd_bg(name: &[u8]) {
+fn cmd_bg(rest: &[u8]) {
+    let (name, args) = split_cmd(rest);
+    if name.is_empty() {
+        err(b"bg: need a program name\r\n", b"");
+        return;
+    }
+    if !install_argv(name, args) {
+        err(b"bg: arguments too long\r\n", b"");
+        return;
+    }
     let pid = spawn(name);
     if pid == u64::MAX {
         return;
@@ -624,7 +649,7 @@ fn cmd_osconf() {
 fn cmd_edit(rest: &[u8]) {
     let default = b"/edit.txt";
     let path: &[u8] = if rest.is_empty() { &default[..] } else { rest };
-    if sys::set_arg(path) == u64::MAX {
+    if !install_argv_one(b"edit", path) {
         err(b"edit: bad path\r\n", b"");
         return;
     }
@@ -649,15 +674,111 @@ fn cmd_games() {
     sys::clear();
 }
 
-fn cmd_exec(name: &[u8]) {
+fn cmd_crash(rest: &[u8]) {
+    if !install_argv(b"crash", rest) {
+        err(b"crash: arguments too long\r\n", b"");
+        return;
+    }
+    let pid = spawn(b"crash");
+    if pid == u64::MAX {
+        return;
+    }
+    let code = sys::wait(pid);
+    print(b"crash: pid ");
+    print_dec(pid);
+    print(b" exited with ");
+    print_dec(code);
+    print(b", shell survived\r\n");
+}
+
+fn cmd_files() {
+    let pid = sys::spawn(b"files");
+    if pid == u64::MAX {
+        err(b"files: cannot start\r\n", b"");
+        return;
+    }
+    sys::wait(pid);
+    sys::header(0);
+    sys::clear();
+}
+
+fn cmd_exec(rest: &[u8]) {
+    let (name, args) = split_cmd(rest);
     if name.is_empty() {
         err(b"exec: need a program name\r\n", b"");
+        return;
+    }
+    if !install_argv(name, args) {
+        err(b"exec: arguments too long\r\n", b"");
         return;
     }
     // 成功时不会返回
     if sys::exec(name) == u64::MAX {
         err(b"exec: no such program: ", name);
     }
+}
+
+fn cmd_cd(path: &[u8]) {
+    let path: &[u8] = if path.is_empty() { b"." } else { path };
+    if sys::chdir(path) == u64::MAX {
+        err(b"cd: no such directory: ", path);
+    }
+}
+
+fn cmd_pwd() {
+    let mut buf = [0u8; 128];
+    let n = sys::getcwd(&mut buf);
+    if n == u64::MAX {
+        err(b"pwd: failed\r\n", b"");
+        return;
+    }
+    print(&buf[..n as usize]);
+    print(b"\r\n");
+}
+
+const ARG_BUF: usize = 256;
+
+fn push_arg(buf: &mut [u8; ARG_BUF], len: &mut usize, s: &[u8]) -> bool {
+    if *len + s.len() + 1 > ARG_BUF {
+        return false;
+    }
+    buf[*len..*len + s.len()].copy_from_slice(s);
+    *len += s.len();
+    buf[*len] = 0;
+    *len += 1;
+    true
+}
+
+/// argv[0] = program，后面按空格拆分
+fn install_argv(prog: &[u8], rest: &[u8]) -> bool {
+    let mut buf = [0u8; ARG_BUF];
+    let mut len = 0usize;
+    if !push_arg(&mut buf, &mut len, prog) {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < rest.len() {
+        while i < rest.len() && rest[i] == b' ' {
+            i += 1;
+        }
+        let start = i;
+        while i < rest.len() && rest[i] != b' ' {
+            i += 1;
+        }
+        if start < i && !push_arg(&mut buf, &mut len, &rest[start..i]) {
+            return false;
+        }
+    }
+    sys::set_argv(&buf[..len]) == 0
+}
+
+/// 一个程序 + 一个参数，参数里的空格保留
+fn install_argv_one(prog: &[u8], arg: &[u8]) -> bool {
+    let mut buf = [0u8; ARG_BUF];
+    let mut len = 0usize;
+    push_arg(&mut buf, &mut len, prog)
+        && push_arg(&mut buf, &mut len, arg)
+        && sys::set_argv(&buf[..len]) == 0
 }
 
 fn parse_dec(s: &[u8]) -> Option<u64> {
@@ -732,12 +853,14 @@ fn confirm_poweroff() {
 }
 
 const COMMANDS: &[&str] = &[
-    "help", "ver", "sysinfo", "ticks", "timer", "heap", "clear", "reboot", "poweroff", "ls",
-    "cat", "echo", "touch", "mkdir", "rm", "run", "bg", "wait", "exec", "ps", "pid", "osconf",
-    "edit", "games",
+    "help", "ver", "sysinfo", "ticks", "timer", "heap", "clear", "reboot", "poweroff", "ls", "cat",
+    "echo", "touch", "mkdir", "rm", "cd", "pwd", "run", "bg", "wait", "exec", "ps", "pid",
+    "osconf", "edit", "games", "crash", "files",
 ];
 
-const PROGRAMS: &[&str] = &["shell", "hello", "spin", "osconf", "edit", "games"];
+const PROGRAMS: &[&str] = &[
+    "shell", "hello", "spin", "osconf", "edit", "games", "args", "crash", "files",
+];
 
 const MAX_MATCHES: usize = 24;
 
@@ -748,6 +871,7 @@ fn is_path_cmd(cmd: &[u8]) -> bool {
         || cmd == b"touch"
         || cmd == b"mkdir"
         || cmd == b"edit"
+        || cmd == b"cd"
 }
 
 fn push_match(
@@ -775,13 +899,9 @@ fn path_matches(
     let slash = token_prefix.iter().rposition(|&c| c == b'/');
     let (dir_prefix, base, dir_path): (&[u8], &[u8], &[u8]) = match slash {
         Some(i) => (&token_prefix[..=i], &token_prefix[i + 1..], {
-            if i == 0 {
-                b"/"
-            } else {
-                &token_prefix[..i]
-            }
+            if i == 0 { b"/" } else { &token_prefix[..i] }
         }),
-        None => (&token_prefix[..0], token_prefix, b"/"),
+        None => (&token_prefix[..0], token_prefix, b"."),
     };
 
     let fd = sys::open(dir_path, sys::O_RDONLY);

@@ -5,7 +5,7 @@
 #![no_std]
 #![no_main]
 
-use user::sys;
+use user::{sys, ui};
 
 const DEFAULT_PATH: &[u8] = b"/edit.txt";
 const PATH_MAX: usize = 128;
@@ -207,13 +207,40 @@ impl Editor {
             self.top = line + 1 - l.rows;
         }
 
-        sys::fill_rect(l.px + 4, l.py + 4, (l.pw - 8) as u32, (l.ph - 8) as u32, self.pal.panel);
+        sys::fill_rect(
+            l.px + 4,
+            l.py + 4,
+            (l.pw - 8) as u32,
+            (l.ph - 8) as u32,
+            self.pal.panel,
+        );
 
         // 文件路径和错误提示
-        sys::text(l.px + 16, l.py + 10, 1, self.pal.dim, self.pal.panel, b"file: ");
-        sys::text(l.px + 64, l.py + 10, 1, self.pal.dim, self.pal.panel, self.path());
+        sys::text(
+            l.px + 16,
+            l.py + 10,
+            1,
+            self.pal.dim,
+            self.pal.panel,
+            b"file: ",
+        );
+        sys::text(
+            l.px + 64,
+            l.py + 10,
+            1,
+            self.pal.dim,
+            self.pal.panel,
+            self.path(),
+        );
         if self.failed {
-            sys::text(l.px + l.pw - 144, l.py + 10, 1, self.pal.error, self.pal.panel, b"SAVE FAILED");
+            sys::text(
+                l.px + l.pw - 144,
+                l.py + 10,
+                1,
+                self.pal.error,
+                self.pal.panel,
+                b"SAVE FAILED",
+            );
         }
 
         // 可见行
@@ -229,7 +256,14 @@ impl Editor {
                 let n = (end - start).min(l.cols);
                 if n > 0 {
                     let y = l.ty + ((li - self.top) as i32) * CH;
-                    sys::text(l.tx, y, SCALE as u32, self.pal.fg, self.pal.panel, &self.buf[start..start + n]);
+                    sys::text(
+                        l.tx,
+                        y,
+                        SCALE as u32,
+                        self.pal.fg,
+                        self.pal.panel,
+                        &self.buf[start..start + n],
+                    );
                 }
             }
             if idx >= self.len {
@@ -243,26 +277,24 @@ impl Editor {
         if line >= self.top && line < self.top + l.rows {
             let row = (line - self.top) as i32;
             let ccol = col.min(l.cols.saturating_sub(1)) as i32;
-            sys::fill_rect(l.tx + ccol * CW, l.ty + row * CH, 3, CH as u32, self.pal.accent);
+            sys::fill_rect(
+                l.tx + ccol * CW,
+                l.ty + row * CH,
+                3,
+                CH as u32,
+                self.pal.accent,
+            );
         }
 
         // 底部快捷键
         sys::fill_rect(0, l.h - 70, l.w as u32, 70, self.pal.bg);
-        let hw = HINTS.len() as i32 * CW;
-        sys::text((l.w - hw) / 2, l.h - 48, SCALE as u32, self.pal.dim, self.pal.bg, HINTS);
+        ui::hint(l.w, l.h, self.pal, HINTS);
     }
 
     fn draw_all(&self, l: &Layout) {
         sys::fill_rect(0, 0, l.w as u32, l.h as u32, self.pal.bg);
         sys::header(2);
-        sys::fill_rect(l.px, l.py, l.pw as u32, l.ph as u32, self.pal.accent);
-        sys::fill_rect(
-            l.px + 3,
-            l.py + 3,
-            (l.pw - 6) as u32,
-            (l.ph - 6) as u32,
-            self.pal.panel,
-        );
+        ui::panel(l.px, l.py, l.pw, l.ph, self.pal);
     }
 }
 
@@ -276,12 +308,24 @@ pub extern "C" fn _start() -> ! {
     let mut ed = Editor::new();
     ed.cols = l.cols;
 
-    let mut arg = [0u8; PATH_MAX];
-    let n = sys::get_arg(&mut arg);
-    if n == u64::MAX || n == 0 {
-        ed.set_path(DEFAULT_PATH);
+    // argv[0] = "edit"，argv[1] 是路径
+    let mut argv = [0u8; 256];
+    let n = sys::get_argv(&mut argv);
+    let mut i = 0usize;
+    while i < n as usize && argv[i] != 0 {
+        i += 1;
+    }
+    if i < n as usize {
+        i += 1;
+    }
+    let start = i;
+    while i < n as usize && argv[i] != 0 {
+        i += 1;
+    }
+    if start < i {
+        ed.set_path(&argv[start..i]);
     } else {
-        ed.set_path(&arg[..(n as usize).min(PATH_MAX)]);
+        ed.set_path(DEFAULT_PATH);
     }
     ed.load();
 

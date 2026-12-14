@@ -7,6 +7,8 @@
 
 use core::ptr::{addr_of, addr_of_mut};
 
+use crate::arch::{inb, outb};
+
 const CMOS_INDEX: u16 = 0x70;
 const CMOS_DATA: u16 = 0x71;
 const FORMAT_LEN: usize = 19;
@@ -15,16 +17,6 @@ static mut NOW: [u8; FORMAT_LEN] = *b"0000-00-00 00-00-00";
 static mut VALID: bool = false;
 static mut COUNTER: u32 = 0;
 static mut OFFSET_HOURS: i32 = 0;
-
-unsafe fn outb(port: u16, value: u8) {
-    core::arch::asm!("out dx, al", in("dx") port, in("al") value);
-}
-
-unsafe fn inb(port: u16) -> u8 {
-    let v: u8;
-    core::arch::asm!("in al, dx", in("dx") port, out("al") v);
-    v
-}
 
 unsafe fn cmos(reg: u8) -> u8 {
     // bit 7 = 0x80 关闭 NMI
@@ -74,7 +66,11 @@ fn days_from_civil(y: i32, m: u32, d: u32) -> i64 {
 
 fn civil_from_days(z: i64) -> (i32, u32, u32) {
     let z = z + 719468;
-    let era = if z >= 0 { z / 146097 } else { (z - 146096) / 146097 };
+    let era = if z >= 0 {
+        z / 146097
+    } else {
+        (z - 146096) / 146097
+    };
     let doe = z - era * 146097;
     let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
     let y = yoe + era * 400;
@@ -133,14 +129,12 @@ fn read_time(out: &mut [u8; FORMAT_LEN]) -> bool {
             }
         }
 
-        if century < 19 || century > 21 {
+        if !(19..=21).contains(&century) {
             century = 20;
         }
 
-        if month < 1
-            || month > 12
-            || day < 1
-            || day > 31
+        if !(1..=12).contains(&month)
+            || !(1..=31).contains(&day)
             || hour > 23
             || min > 59
             || sec > 59
@@ -164,7 +158,7 @@ fn read_time(out: &mut [u8; FORMAT_LEN]) -> bool {
         let min = ((total % 3600) / 60) as u8;
         let sec = (total % 60) as u8;
 
-        if year < 0 || year > 9999 {
+        if !(0..=9999).contains(&year) {
             return false;
         }
 
@@ -246,9 +240,8 @@ pub fn tick() {
         return;
     }
 
-    let changed = unsafe {
-        core::ptr::read(addr_of!(NOW)) != buf || !core::ptr::read(addr_of!(VALID))
-    };
+    let changed =
+        unsafe { core::ptr::read(addr_of!(NOW)) != buf || !core::ptr::read(addr_of!(VALID)) };
     if changed {
         unsafe {
             core::ptr::write(addr_of_mut!(NOW), buf);

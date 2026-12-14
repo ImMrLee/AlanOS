@@ -6,7 +6,7 @@
 #![no_std]
 #![no_main]
 
-use user::sys;
+use user::{sys, ui};
 
 const THEME_NAMES: [&str; 4] = ["Teal", "Amber", "Blue", "Mono"];
 const BLINK_TICKS: [u64; 4] = [25, 50, 100, 200];
@@ -16,16 +16,14 @@ const FONT_LABELS: [&str; 3] = ["2x", "3x", "4x"];
 
 /// 16x16 圆圈 + 字母 i
 const ICON_INFO: [u8; 32] = [
-    0x00, 0x00, 0x07, 0xe0, 0x1f, 0xf8, 0x38, 0x1c, 0x31, 0x8c, 0x60, 0x06, 0x60, 0x06, 0x61,
-    0x86, 0x61, 0x86, 0x61, 0x86, 0x61, 0x86, 0x31, 0x8c, 0x38, 0x1c, 0x1f, 0xf8, 0x07, 0xe0,
-    0x00, 0x00,
+    0x00, 0x00, 0x07, 0xe0, 0x1f, 0xf8, 0x38, 0x1c, 0x31, 0x8c, 0x60, 0x06, 0x60, 0x06, 0x61, 0x86,
+    0x61, 0x86, 0x61, 0x86, 0x61, 0x86, 0x31, 0x8c, 0x38, 0x1c, 0x1f, 0xf8, 0x07, 0xe0, 0x00, 0x00,
 ];
 
 /// 16x16 电源符号
 const ICON_POWER: [u8; 32] = [
-    0x00, 0x00, 0x01, 0x80, 0x01, 0x80, 0x09, 0x90, 0x19, 0x98, 0x39, 0x9c, 0x31, 0x8c, 0x61,
-    0x86, 0x60, 0x06, 0x60, 0x06, 0x60, 0x06, 0x30, 0x0c, 0x30, 0x0c, 0x18, 0x18, 0x0f, 0xf0,
-    0x07, 0xe0,
+    0x00, 0x00, 0x01, 0x80, 0x01, 0x80, 0x09, 0x90, 0x19, 0x98, 0x39, 0x9c, 0x31, 0x8c, 0x61, 0x86,
+    0x60, 0x06, 0x60, 0x06, 0x60, 0x06, 0x30, 0x0c, 0x30, 0x0c, 0x18, 0x18, 0x0f, 0xf0, 0x07, 0xe0,
 ];
 
 #[derive(Clone, Copy, PartialEq)]
@@ -190,7 +188,11 @@ impl App {
                 b"Pixel format".as_slice(),
                 b"UTC offset".as_slice(),
             ][i],
-            Page::Display => [b"Theme".as_slice(), b"Cursor blink".as_slice(), b"Console font".as_slice()][i],
+            Page::Display => [
+                b"Theme".as_slice(),
+                b"Cursor blink".as_slice(),
+                b"Console font".as_slice(),
+            ][i],
             Page::Power => [b"Reboot".as_slice(), b"Power off".as_slice()][i],
             Page::Home => b"",
         }
@@ -309,7 +311,11 @@ impl App {
             let bx = x0 + i as i32 * (tile_w + gap);
             let selected = i == self.home_sel;
             let border = if selected { 5 } else { 2 };
-            let border_color = if selected { self.th.accent } else { self.th.dim };
+            let border_color = if selected {
+                self.th.accent
+            } else {
+                self.th.dim
+            };
 
             sys::fill_rect(bx, y0, tile_w as u32, tile_h as u32, border_color);
             sys::fill_rect(
@@ -337,9 +343,10 @@ impl App {
             );
         }
 
-        self.draw_hint(
+        ui::hint(
             w,
             h,
+            self.th,
             b"Left/Right Select    Enter Open    Esc/Ctrl+C Exit",
         );
     }
@@ -364,14 +371,7 @@ impl App {
         let pw = w - 240;
         let ph = h - 220;
 
-        sys::fill_rect(px, py, pw as u32, ph as u32, self.th.accent);
-        sys::fill_rect(
-            px + 3,
-            py + 3,
-            (pw - 6) as u32,
-            (ph - 6) as u32,
-            self.th.panel,
-        );
+        ui::panel(px, py, pw, ph, self.th);
 
         let title = self.page_title();
         sys::text(px + 32, py + 24, 3, self.th.accent, self.th.panel, title);
@@ -396,8 +396,8 @@ impl App {
                 sys::text(vx, y, 2, fg, bg, val);
                 if self.item_is_adjustable(i) {
                     let arrow = if selected { self.th.bg } else { self.th.dim };
-                    self.draw_arrow(vx - 44, y + 4, true, arrow);
-                    self.draw_arrow(vx + val.len() as i32 * 16 + 16, y + 4, false, arrow);
+                    ui::arrow(vx - 44, y + 4, true, arrow);
+                    ui::arrow(vx + val.len() as i32 * 16 + 16, y + 4, false, arrow);
                 }
             }
         }
@@ -408,35 +408,7 @@ impl App {
             Page::Power => b"Up/Down Select    Enter Confirm    Esc Back",
             Page::Home => b"",
         };
-        self.draw_hint(w, h, hint);
-    }
-
-    fn draw_arrow(&self, x: i32, y: i32, left: bool, color: u32) {
-        if left {
-            sys::fill_rect(x, y + 9, 4, 6, color);
-            sys::fill_rect(x + 4, y + 6, 4, 12, color);
-            sys::fill_rect(x + 8, y + 3, 4, 18, color);
-            sys::fill_rect(x + 12, y, 4, 24, color);
-            sys::fill_rect(x + 16, y + 9, 12, 6, color);
-        } else {
-            sys::fill_rect(x, y + 9, 12, 6, color);
-            sys::fill_rect(x + 12, y, 4, 24, color);
-            sys::fill_rect(x + 16, y + 3, 4, 18, color);
-            sys::fill_rect(x + 20, y + 6, 4, 12, color);
-            sys::fill_rect(x + 24, y + 9, 4, 6, color);
-        }
-    }
-
-    fn draw_hint(&self, w: i32, h: i32, hint: &[u8]) {
-        let hw = hint.len() as i32 * 16;
-        sys::text(
-            (w - hw) / 2,
-            h - 46,
-            2,
-            self.th.dim,
-            self.th.bg,
-            hint,
-        );
+        ui::hint(w, h, self.th, hint);
     }
 
     fn draw_confirm(&self, w: i32, h: i32) {
@@ -445,14 +417,7 @@ impl App {
         let mx = (w - mw) / 2;
         let my = (h - mh) / 2;
 
-        sys::fill_rect(mx, my, mw as u32, mh as u32, self.th.accent);
-        sys::fill_rect(
-            mx + 3,
-            my + 3,
-            (mw - 6) as u32,
-            (mh - 6) as u32,
-            self.th.panel,
-        );
+        ui::panel(mx, my, mw, mh, self.th);
 
         let title: &[u8] = if self.confirm == Some(0) {
             b"Reboot now?"
@@ -485,7 +450,11 @@ impl App {
             y,
             w as u32,
             h as u32,
-            if selected { self.th.accent } else { self.th.dim },
+            if selected {
+                self.th.accent
+            } else {
+                self.th.dim
+            },
         );
         sys::fill_rect(x + 2, y + 2, (w - 4) as u32, (h - 4) as u32, bg);
         let tw = label.len() as i32 * 16;

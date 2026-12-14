@@ -13,7 +13,9 @@
 
 use core::cell::UnsafeCell;
 
+use crate::fd::FdTable;
 use crate::frame;
+use crate::vfs;
 use crate::{
     EMPTY_SPACE, UserSpace, console, enter_user, free_user_space, load_elf, map_user_stack,
     new_user_space, set_kernel_stack, switch_cr3, user_rsp_get, user_rsp_set,
@@ -23,7 +25,7 @@ const LAPIC_BASE: u64 = 0xFEE0_0000;
 const TIMER_VECTOR: usize = 0x20;
 pub const MAX_PROCS: usize = 8;
 const KSTACK_PAGES: usize = 4; // 16 KiB
-pub const ARG_MAX: usize = 128;
+pub use shared::ARG_MAX;
 
 pub const ST_FREE: u8 = 0;
 pub const ST_READY: u8 = 1;
@@ -47,8 +49,11 @@ pub struct Process {
     pub user_rsp: u64,
     pub entry: u64,
     pub user_stack: u64,
-    pub arg_len: usize,
-    pub arg: [u8; ARG_MAX],
+    pub argv: [u8; ARG_MAX],
+    pub argv_len: usize,
+    pub fds: FdTable,
+    pub cwd: [u8; vfs::PATH_MAX],
+    pub cwd_len: usize,
 }
 
 const PROC_EMPTY: Process = Process {
@@ -63,8 +68,11 @@ const PROC_EMPTY: Process = Process {
     user_rsp: 0,
     entry: 0,
     user_stack: 0,
-    arg_len: 0,
-    arg: [0; ARG_MAX],
+    argv: [0; ARG_MAX],
+    argv_len: 0,
+    fds: FdTable::new(),
+    cwd: [0; vfs::PATH_MAX],
+    cwd_len: 0,
 };
 
 struct Sched {
@@ -208,7 +216,7 @@ unsafe fn calibrate_lapic() -> u64 {
     let remaining = lapic_read(0x390) as u64;
     let elapsed = 0xFFFF_FFFFu64.saturating_sub(remaining);
     let freq = elapsed * 20;
-    if freq < 1_000_000 || freq > 10_000_000_000 {
+    if !(1_000_000..=10_000_000_000).contains(&freq) {
         100_000_000 // 校准失败时退回一个保守值
     } else {
         freq
@@ -324,8 +332,11 @@ pub fn init_processes(kernel_root: u64) {
             user_rsp: 0,
             entry: idle_main as *const () as u64,
             user_stack: kstack_top,
-            arg_len: 0,
-            arg: [0; ARG_MAX],
+            argv: [0; ARG_MAX],
+            argv_len: 0,
+            fds: FdTable::new(),
+            cwd: root_cwd(),
+            cwd_len: 1,
         };
 
         crate::debug_puts("sched: idle stack=");
@@ -416,8 +427,10 @@ pub fn spawn(elf: &'static [u8]) -> Option<u64> {
         (*s).next_pid += 1;
         let parent_pid = (*s).procs[(*s).current].pid;
         let kstack_top = kstack + (KSTACK_PAGES * 4096) as u64;
-        let parent_arg = (*s).procs[(*s).current].arg;
-        let parent_arg_len = (*s).procs[(*s).current].arg_len;
+        let parent_argv = (*s).procs[(*s).current].argv;
+        let parent_argv_len = (*s).procs[(*s).current].argv_len;
+        let parent_cwd = (*s).procs[(*s).current].cwd;
+        let parent_cwd_len = (*s).procs[(*s).current].cwd_len;
 
         (*s).procs[idx] = Process {
             state: ST_READY,
@@ -431,8 +444,11 @@ pub fn spawn(elf: &'static [u8]) -> Option<u64> {
             user_rsp: user_stack,
             entry,
             user_stack,
-            arg_len: parent_arg_len,
-            arg: parent_arg,
+            argv: parent_argv,
+            argv_len: parent_argv_len,
+            fds: FdTable::new(),
+            cwd: parent_cwd,
+            cwd_len: parent_cwd_len,
         };
 
         crate::debug_puts("sched: spawn pid=");
@@ -524,10 +540,10 @@ pub fn exit(code: u64) -> ! {
         (*s).procs[cur].exit_code = code;
 
         let parent = (*s).procs[cur].parent;
-        if let Some(pi) = find_pid(s, parent) {
-            if (*s).procs[pi].state == ST_BLOCKED {
-                (*s).procs[pi].state = ST_READY;
-            }
+        if let Some(pi) = find_pid(s, parent)
+            && (*s).procs[pi].state == ST_BLOCKED
+        {
+            (*s).procs[pi].state = ST_READY;
         }
 
         let next = pick_next(s, cur);
@@ -612,28 +628,91 @@ pub fn exec(elf: &'static [u8]) -> u64 {
     }
 }
 
-/// 把一段字符串存进当前进程的参数缓冲区
-pub fn set_arg(s: &[u8]) -> bool {
-    let st = sched();
+fn root_cwd() -> [u8; vfs::PATH_MAX] {
+    let mut c = [0u8; vfs::PATH_MAX];
+    c[0] = b'/';
+    c
+}
+
+/// 当前进程的文件描述符表（内核单 CPU，调用方在 syscall 上下文）
+pub fn current_fds() -> *mut FdTable {
+    let s = sched();
+    unsafe { &mut (*s).procs[(*s).current].fds }
+}
+
+pub fn current_cwd() -> &'static [u8] {
+    let s = sched();
     unsafe {
-        if s.len() > ARG_MAX {
-            return false;
-        }
-        let cur = (*st).current;
-        let p = &mut (*st).procs[cur];
-        p.arg[..s.len()].copy_from_slice(s);
-        p.arg_len = s.len();
+        let p = &(*s).procs[(*s).current];
+        core::slice::from_raw_parts(p.cwd.as_ptr(), p.cwd_len)
+    }
+}
+
+/// 设置当前进程 cwd，传入的必须是归一化后的绝对路径
+pub fn set_cwd(path: &[u8]) -> bool {
+    if path.is_empty() || path.len() > vfs::PATH_MAX || path[0] != b'/' {
+        return false;
+    }
+    let s = sched();
+    unsafe {
+        let p = &mut (*s).procs[(*s).current];
+        p.cwd[..path.len()].copy_from_slice(path);
+        p.cwd_len = path.len();
     }
     true
 }
 
-/// 读取当前进程的参数，返回实际写入的字节数
+/// 替换当前进程的 argv：NUL 分隔的原始字节
+pub fn set_argv(args: &[u8]) -> bool {
+    if args.len() > ARG_MAX {
+        return false;
+    }
+    let st = sched();
+    unsafe {
+        let cur = (*st).current;
+        let p = &mut (*st).procs[cur];
+        p.argv[..args.len()].copy_from_slice(args);
+        p.argv_len = args.len();
+    }
+    true
+}
+
+pub fn get_argv(buf: &mut [u8]) -> usize {
+    let st = sched();
+    unsafe {
+        let p = &(*st).procs[(*st).current];
+        let n = core::cmp::min(p.argv_len, buf.len());
+        buf[..n].copy_from_slice(&p.argv[..n]);
+        n
+    }
+}
+
+/// 兼容旧接口：只设置第一个参数
+pub fn set_arg(s: &[u8]) -> bool {
+    if s.len() + 1 > ARG_MAX {
+        return false;
+    }
+    let st = sched();
+    unsafe {
+        let cur = (*st).current;
+        let p = &mut (*st).procs[cur];
+        p.argv[..s.len()].copy_from_slice(s);
+        p.argv[s.len()] = 0;
+        p.argv_len = s.len() + 1;
+    }
+    true
+}
+
+/// 兼容旧接口：返回第一个参数
 pub fn get_arg(buf: &mut [u8]) -> usize {
     let st = sched();
     unsafe {
         let p = &(*st).procs[(*st).current];
-        let n = core::cmp::min(p.arg_len, buf.len());
-        buf[..n].copy_from_slice(&p.arg[..n]);
+        let mut n = 0;
+        while n < p.argv_len && n < buf.len() && p.argv[n] != 0 {
+            n += 1;
+        }
+        buf[..n].copy_from_slice(&p.argv[..n]);
         n
     }
 }

@@ -1,27 +1,18 @@
 //! 内存文件系统（ramfs）：固定 inode 表 + 固定数据池。
 //!
-//! 路径一律相对根目录，`/a/b` 和 `a/b` 等价。
+//! 通过 `vfs::FileSystem` 接口挂载到根目录。
 //! 文件名最长 32 字节，单文件最大 8KiB，最多 32 个 inode。
 
 #![allow(unsafe_op_in_unsafe_fn)]
 
 use core::ptr::addr_of_mut;
 
+use crate::vfs::{FileId, FileSystem, Stat};
+
 pub const MAX_INODES: usize = 32;
-pub const NAME_MAX: usize = 32;
+pub use shared::NAME_MAX;
 pub const FILE_MAX: usize = 8 * 1024;
 const POOL_SIZE: usize = MAX_INODES * FILE_MAX;
-const MAX_FDS: usize = 16;
-
-/// 文件 fd 从 4 开始，0..=3 留给 stdin/stdout/stderr/绿色输出
-pub const FD_FIRST: u64 = 4;
-
-pub const O_RDONLY: u32 = 0;
-pub const O_WRONLY: u32 = 1;
-pub const O_RDWR: u32 = 2;
-pub const O_CREAT: u32 = 0x40;
-pub const O_TRUNC: u32 = 0x200;
-pub const O_APPEND: u32 = 0x400;
 
 #[derive(Clone, Copy)]
 struct Inode {
@@ -44,45 +35,24 @@ const EMPTY: Inode = Inode {
     offset: 0,
 };
 
-#[derive(Clone, Copy)]
-struct Fd {
-    used: bool,
-    inode: u16,
-    pos: usize,
-    flags: u32,
-}
-
-const FD_EMPTY: Fd = Fd {
-    used: false,
-    inode: 0,
-    pos: 0,
-    flags: 0,
-};
-
 static mut INODES: [Inode; MAX_INODES] = [EMPTY; MAX_INODES];
 static mut POOL: [u8; POOL_SIZE] = [0; POOL_SIZE];
-static mut FDS: [Fd; MAX_FDS] = [FD_EMPTY; MAX_FDS];
 
 fn inode(i: usize) -> *mut Inode {
     unsafe { (addr_of_mut!(INODES) as *mut Inode).add(i) }
-}
-
-fn fd(i: usize) -> *mut Fd {
-    unsafe { (addr_of_mut!(FDS) as *mut Fd).add(i) }
 }
 
 fn pool() -> *mut u8 {
     addr_of_mut!(POOL) as *mut u8
 }
 
+pub struct RamFs;
+
 /// 初始化根目录，并放一个 /readme.txt
 pub fn init() {
     unsafe {
         for i in 0..MAX_INODES {
             *inode(i) = EMPTY;
-        }
-        for i in 0..MAX_FDS {
-            *fd(i) = FD_EMPTY;
         }
 
         let root = inode(0);
@@ -93,9 +63,18 @@ pub fn init() {
         (*root).name_len = 1;
     }
 
-    if let Some(f) = open(b"/readme.txt", O_WRONLY | O_CREAT | O_TRUNC) {
-        write_fd(f, b"Welcome to AlanOS, Made With Rust And Heart.\r\n");
-        close(f);
+    // 有 FAT32 磁盘时，在根目录放一个挂载点占位
+    if crate::fat32::mounted() {
+        let _ = create(b"/disk", true);
+    }
+
+    if let Some(id) = create(b"/readme.txt", false) {
+        let msg = b"Welcome to AlanOS, Made With Rust And Heart.\r\n";
+        let ino = inode(id);
+        unsafe {
+            core::ptr::copy_nonoverlapping(msg.as_ptr(), pool().add((*ino).offset), msg.len());
+            (*ino).size = msg.len();
+        }
     }
 }
 
@@ -119,7 +98,7 @@ fn find_child(dir: usize, name: &[u8]) -> Option<usize> {
 }
 
 /// 解析路径，返回 inode 下标；不存在返回 None
-pub fn lookup(path: &[u8]) -> Option<usize> {
+fn lookup(path: &[u8]) -> Option<usize> {
     let mut cur = 0usize;
     let mut i = 0usize;
     while i < path.len() {
@@ -195,18 +174,13 @@ fn create(path: &[u8], is_dir: bool) -> Option<usize> {
     None
 }
 
-pub fn mkdir(path: &[u8]) -> bool {
-    create(path, true).is_some()
-}
-
-pub fn unlink(path: &[u8]) -> bool {
+fn unlink(path: &[u8]) -> bool {
     let Some(idx) = lookup(path) else {
         return false;
     };
     if idx == 0 {
         return false;
     }
-
     let ino = inode(idx);
     unsafe {
         if (*ino).is_dir {
@@ -224,147 +198,122 @@ pub fn unlink(path: &[u8]) -> bool {
     true
 }
 
-/// 返回 (是否目录, 文件大小)
-pub fn stat(path: &[u8]) -> Option<(bool, usize)> {
-    let idx = lookup(path)?;
-    let ino = inode(idx);
-    unsafe { Some(((*ino).is_dir, (*ino).size)) }
+fn mkdir(path: &[u8]) -> bool {
+    create(path, true).is_some()
 }
 
-pub fn open(path: &[u8], flags: u32) -> Option<u64> {
-    let idx = match lookup(path) {
-        Some(i) => i,
-        None => {
-            if flags & O_CREAT == 0 {
+impl FileSystem for RamFs {
+    fn lookup(&self, path: &[u8]) -> Option<FileId> {
+        lookup(path).map(|i| i as FileId)
+    }
+
+    fn create(&self, path: &[u8], dir: bool) -> Option<FileId> {
+        create(path, dir).map(|i| i as FileId)
+    }
+
+    fn stat(&self, id: FileId) -> Option<Stat> {
+        let idx = id as usize;
+        if idx >= MAX_INODES {
+            return None;
+        }
+        let ino = inode(idx);
+        unsafe {
+            if !(*ino).used {
                 return None;
             }
-            create(path, false)?
+            Some(Stat {
+                is_dir: (*ino).is_dir,
+                size: (*ino).size,
+            })
         }
-    };
+    }
 
-    let ino = inode(idx);
-    unsafe {
-        if (*ino).is_dir && flags & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC) != 0 {
+    fn read(&self, id: FileId, offset: usize, buf: &mut [u8]) -> Option<usize> {
+        let idx = id as usize;
+        if idx >= MAX_INODES {
             return None;
         }
-        if !(*ino).is_dir && flags & O_TRUNC != 0 {
-            (*ino).size = 0;
+        let ino = inode(idx);
+        unsafe {
+            if !(*ino).used || (*ino).is_dir {
+                return None;
+            }
+            if offset >= (*ino).size {
+                return Some(0);
+            }
+            let n = ((*ino).size - offset).min(buf.len());
+            core::ptr::copy_nonoverlapping(pool().add((*ino).offset + offset), buf.as_mut_ptr(), n);
+            Some(n)
         }
     }
 
-    let slot = (0..MAX_FDS).find(|&i| unsafe { !(*fd(i)).used })?;
-    let pos = if flags & O_APPEND != 0 {
-        unsafe { (*ino).size }
-    } else {
-        0
-    };
-    unsafe {
-        *fd(slot) = Fd {
-            used: true,
-            inode: idx as u16,
-            pos,
-            flags,
-        };
+    fn write(&self, id: FileId, offset: usize, buf: &[u8]) -> Option<usize> {
+        let idx = id as usize;
+        if idx >= MAX_INODES {
+            return None;
+        }
+        let ino = inode(idx);
+        unsafe {
+            if !(*ino).used || (*ino).is_dir {
+                return None;
+            }
+            let pos = offset.min(FILE_MAX);
+            let n = buf.len().min(FILE_MAX - pos);
+            core::ptr::copy_nonoverlapping(buf.as_ptr(), pool().add((*ino).offset + pos), n);
+            let end = pos + n;
+            if end > (*ino).size {
+                (*ino).size = end;
+            }
+            Some(n)
+        }
     }
-    Some(FD_FIRST + slot as u64)
-}
 
-pub fn close(fd_no: u64) -> bool {
-    if fd_no < FD_FIRST {
-        return false;
-    }
-    let slot = (fd_no - FD_FIRST) as usize;
-    if slot >= MAX_FDS {
-        return false;
-    }
-    let f = fd(slot);
-    unsafe {
-        if !(*f).used {
+    fn truncate(&self, id: FileId) -> bool {
+        let idx = id as usize;
+        if idx >= MAX_INODES {
             return false;
         }
-        *f = FD_EMPTY;
-    }
-    true
-}
-
-/// 读文件或目录。目录每一次读返回一个子项名字，读完后返回 0。
-pub fn read_fd(fd_no: u64, buf: &mut [u8]) -> Option<usize> {
-    if fd_no < FD_FIRST {
-        return None;
-    }
-    let slot = (fd_no - FD_FIRST) as usize;
-    if slot >= MAX_FDS {
-        return None;
-    }
-
-    let f = fd(slot);
-    unsafe {
-        if !(*f).used {
-            return None;
-        }
-        if (*f).flags & 3 == O_WRONLY {
-            return None;
-        }
-        let idx = (*f).inode as usize;
         let ino = inode(idx);
+        unsafe {
+            if !(*ino).used || (*ino).is_dir {
+                return false;
+            }
+            (*ino).size = 0;
+            true
+        }
+    }
 
-        if (*ino).is_dir {
-            let mut seen = 0usize;
-            for i in 1..MAX_INODES {
-                let c = inode(i);
+    fn readdir(&self, id: FileId, index: usize, buf: &mut [u8]) -> Result<Option<usize>, ()> {
+        let idx = id as usize;
+        if idx >= MAX_INODES {
+            return Err(());
+        }
+        let dir = inode(idx);
+        if unsafe { !(*dir).used || !(*dir).is_dir } {
+            return Err(());
+        }
+        let mut seen = 0usize;
+        for i in 1..MAX_INODES {
+            let c = inode(i);
+            unsafe {
                 if (*c).used && (*c).parent as usize == idx {
-                    if seen == (*f).pos {
+                    if seen == index {
                         let n = ((*c).name_len as usize).min(buf.len());
                         buf[..n].copy_from_slice(&(&(*c).name)[..n]);
-                        (*f).pos += 1;
-                        return Some(n);
+                        return Ok(Some(n));
                     }
                     seen += 1;
                 }
             }
-            return Some(0);
         }
-
-        let size = (*ino).size;
-        let pos = (*f).pos;
-        if pos >= size {
-            return Some(0);
-        }
-        let n = (size - pos).min(buf.len());
-        core::ptr::copy_nonoverlapping(pool().add((*ino).offset + pos), buf.as_mut_ptr(), n);
-        (*f).pos = pos + n;
-        Some(n)
-    }
-}
-
-pub fn write_fd(fd_no: u64, buf: &[u8]) -> Option<usize> {
-    if fd_no < FD_FIRST {
-        return None;
-    }
-    let slot = (fd_no - FD_FIRST) as usize;
-    if slot >= MAX_FDS {
-        return None;
+        Ok(None)
     }
 
-    let f = fd(slot);
-    unsafe {
-        if !(*f).used {
-            return None;
-        }
-        if (*f).flags & 3 == O_RDONLY {
-            return None;
-        }
-        let ino = inode((*f).inode as usize);
-        if (*ino).is_dir {
-            return None;
-        }
-        let pos = (*f).pos.min(FILE_MAX);
-        let n = buf.len().min(FILE_MAX - pos);
-        core::ptr::copy_nonoverlapping(buf.as_ptr(), pool().add((*ino).offset + pos), n);
-        (*f).pos = pos + n;
-        if (*f).pos > (*ino).size {
-            (*ino).size = (*f).pos;
-        }
-        Some(n)
+    fn unlink(&self, path: &[u8]) -> bool {
+        unlink(path)
+    }
+
+    fn mkdir(&self, path: &[u8]) -> bool {
+        mkdir(path)
     }
 }

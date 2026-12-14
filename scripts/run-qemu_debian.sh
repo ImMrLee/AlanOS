@@ -74,11 +74,23 @@ else
     CPU=(-cpu max)
 fi
 
+DISK_ARGS=()
+if [ -n "${FAT_IMG:-}" ]; then
+  if [ ! -f "$FAT_IMG" ]; then
+    echo "[disk] not found: $FAT_IMG" >&2
+    exit 1
+  fi
+  echo "[disk] $FAT_IMG"
+  DISK_ARGS+=(-drive "id=vd0,file=$FAT_IMG,if=none,format=raw")
+  DISK_ARGS+=(-device "virtio-blk-pci,drive=vd0,disable-legacy=on")
+fi
+
 exec qemu-system-x86_64 \
   -machine "q35,accel=$ACCEL" \
   "${CPU[@]}" -smp 2 -m 1G \
   "${FW_ARGS[@]}" \
   -drive "format=raw,file=fat:rw:esp" \
+  "${DISK_ARGS[@]}" \
   -net none \
   -display "${DISPLAY_MODE:-gtk}" \
   -debugcon stdio \

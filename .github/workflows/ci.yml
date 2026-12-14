@@ -18,6 +18,56 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  lint:
+    name: Format and clippy
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-uefi,x86_64-unknown-none
+          components: rustfmt, clippy
+
+      # 内核用 include_bytes! 嵌入用户程序，clippy 前必须先构建 user
+      - name: Build user programs
+        run: cd user && cargo build --release
+
+      - name: Check formatting
+        run: |
+          cargo fmt --check
+          (cd user && cargo fmt --check)
+
+      - name: Clippy
+        run: |
+          cargo clippy --release -- -D warnings
+          (cd user && cargo clippy --release -- -D warnings)
+
+  smoke:
+    name: QEMU boot smoke test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-uefi,x86_64-unknown-none
+
+      - name: Install QEMU, OVMF and FAT tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq qemu-system-x86 ovmf dosfstools mtools fdisk
+
+      - name: Boot to ring 3
+        run: BOOT_WAIT=45 TIMEOUT=240 ./scripts/smoke.sh
+
+      - name: Boot with virtio-blk + FAT32
+        run: |
+          ./scripts/make-fat-image.sh /tmp/alanos-fat.img
+          FAT_IMG=/tmp/alanos-fat.img BOOT_WAIT=45 TIMEOUT=240 ./scripts/smoke.sh
+
   build:
     name: Build UEFI image
     runs-on: ubuntu-latest
@@ -65,7 +115,7 @@ jobs:
   release:
     name: Publish GitHub Release
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: build
+    needs: [build, lint, smoke]
     runs-on: ubuntu-latest
     permissions:
       contents: write

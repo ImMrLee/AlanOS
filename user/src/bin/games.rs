@@ -2,13 +2,14 @@
 
 #![no_std]
 #![no_main]
+// 棋盘/网格循环经常同时按下标访问多个数组，保留索引更直观。
+#![allow(clippy::needless_range_loop)]
 
-use user::sys;
+use user::{sys, ui};
 
 const ICON_MINE: [u8; 32] = [
-    0x00, 0x00, 0x01, 0x80, 0x01, 0x80, 0x11, 0x88, 0x1b, 0xd8, 0x0f, 0xf0, 0x0f, 0xf0, 0x0f,
-    0xf0, 0x7f, 0xfe, 0x0f, 0xf0, 0x0f, 0xf0, 0x0f, 0xf0, 0x1b, 0xd8, 0x11, 0x88, 0x01, 0x80,
-    0x01, 0x80,
+    0x00, 0x00, 0x01, 0x80, 0x01, 0x80, 0x11, 0x88, 0x1b, 0xd8, 0x0f, 0xf0, 0x0f, 0xf0, 0x0f, 0xf0,
+    0x7f, 0xfe, 0x0f, 0xf0, 0x0f, 0xf0, 0x0f, 0xf0, 0x1b, 0xd8, 0x11, 0x88, 0x01, 0x80, 0x01, 0x80,
 ];
 
 const SNAKE_SPEEDS: [&str; 3] = ["Slow", "Normal", "Fast"];
@@ -16,10 +17,16 @@ const SNAKE_TICKS: [u64; 3] = [25, 12, 8];
 const SNAKE_SIZES: [&str; 4] = ["16 x 16", "20 x 20", "24 x 24", "30 x 30"];
 const SNAKE_GRID: [usize; 4] = [16, 20, 24, 30];
 
-const SIZE_2048: [&str; 7] = ["4 x 4", "5 x 5", "6 x 6", "7 x 7", "8 x 8", "9 x 9", "10 x 10"];
+const SIZE_2048: [&str; 7] = [
+    "4 x 4", "5 x 5", "6 x 6", "7 x 7", "8 x 8", "9 x 9", "10 x 10",
+];
 
 const MINES_DIFFS: [&str; 3] = ["Beginner", "Intermediate", "Expert"];
-const MINES_DETAIL: [&str; 3] = ["9 x 9 / 10 mines", "16 x 16 / 40 mines", "30 x 16 / 99 mines"];
+const MINES_DETAIL: [&str; 3] = [
+    "9 x 9 / 10 mines",
+    "16 x 16 / 40 mines",
+    "30 x 16 / 99 mines",
+];
 const MINES_W: [usize; 3] = [9, 16, 30];
 const MINES_H: [usize; 3] = [9, 16, 16];
 const MINES_N: [usize; 3] = [10, 40, 99];
@@ -174,7 +181,11 @@ impl App {
             let bx = x0 + i as i32 * (tile_w + gap);
             let selected = i == self.sel;
             let border = if selected { 5 } else { 2 };
-            let border_color = if selected { self.th.accent } else { self.th.dim };
+            let border_color = if selected {
+                self.th.accent
+            } else {
+                self.th.dim
+            };
 
             sys::fill_rect(bx, y0, tile_w as u32, tile_h as u32, border_color);
             sys::fill_rect(
@@ -247,8 +258,7 @@ impl App {
     }
 
     fn hint(&self, w: i32, h: i32, text: &[u8]) {
-        let tw = text.len() as i32 * 16;
-        sys::text((w - tw) / 2, h - 46, 2, self.th.dim, self.th.bg, text);
+        ui::hint(w, h, self.th, text);
     }
 
     // ---------------- 配置页 ----------------
@@ -290,10 +300,7 @@ impl App {
     fn config_change(&mut self, game: usize, dir: i32) {
         match game {
             0 => match self.cfg_sel {
-                0 => {
-                    self.cfg.snake_speed =
-                        step(self.cfg.snake_speed, SNAKE_SPEEDS.len(), dir)
-                }
+                0 => self.cfg.snake_speed = step(self.cfg.snake_speed, SNAKE_SPEEDS.len(), dir),
                 1 => self.cfg.snake_size = step(self.cfg.snake_size, SNAKE_SIZES.len(), dir),
                 _ => {}
             },
@@ -309,14 +316,7 @@ impl App {
         let pw = w - 320;
         let ph = h - 240;
 
-        sys::fill_rect(px, py, pw as u32, ph as u32, self.th.accent);
-        sys::fill_rect(
-            px + 3,
-            py + 3,
-            (pw - 6) as u32,
-            (ph - 6) as u32,
-            self.th.panel,
-        );
+        ui::panel(px, py, pw, ph, self.th);
 
         let title: &[u8] = match game {
             0 => b"Snake Settings",
@@ -360,19 +360,7 @@ impl App {
     }
 
     fn draw_arrow(&self, x: i32, y: i32, left: bool, color: u32) {
-        if left {
-            sys::fill_rect(x, y + 9, 4, 6, color);
-            sys::fill_rect(x + 4, y + 6, 4, 12, color);
-            sys::fill_rect(x + 8, y + 3, 4, 18, color);
-            sys::fill_rect(x + 12, y, 4, 24, color);
-            sys::fill_rect(x + 16, y + 9, 12, 6, color);
-        } else {
-            sys::fill_rect(x, y + 9, 12, 6, color);
-            sys::fill_rect(x + 12, y, 4, 24, color);
-            sys::fill_rect(x + 16, y + 3, 4, 18, color);
-            sys::fill_rect(x + 20, y + 6, 4, 12, color);
-            sys::fill_rect(x + 24, y + 9, 4, 6, color);
-        }
+        ui::arrow(x, y, left, color);
     }
 
     // ---------------- 2048 ----------------
@@ -404,7 +392,11 @@ impl App {
         }
         self.rng = self.rng.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
         let idx = empty[(self.rng as usize) % count];
-        self.board[idx] = if (self.rng >> 16) % 10 == 0 { 4 } else { 2 };
+        self.board[idx] = if (self.rng >> 16).is_multiple_of(10) {
+            4
+        } else {
+            2
+        };
     }
 
     fn can_move(&self) -> bool {
@@ -494,7 +486,13 @@ impl App {
         let bx = (w - side) / 2;
         let by = 120;
 
-        sys::fill_rect(bx - 6, by - 6, (side + 12) as u32, (side + 12) as u32, self.th.accent);
+        sys::fill_rect(
+            bx - 6,
+            by - 6,
+            (side + 12) as u32,
+            (side + 12) as u32,
+            self.th.accent,
+        );
         sys::fill_rect(bx, by, side as u32, side as u32, self.th.panel);
 
         for r in 0..n {
@@ -508,7 +506,7 @@ impl App {
 
                 if v != 0 {
                     let mut buf = [0u8; 12];
-                    let digits = format_u32(v, &mut buf);
+                    let digits = ui::fmt_u32(v, &mut buf);
                     let mut sc = 4;
                     while sc > 1
                         && (digits.len() as i32 * 8 * sc > inner - 8 || 16 * sc > inner - 8)
@@ -532,7 +530,13 @@ impl App {
         self.hint(w, h, b"Arrows/WASD Move    R Restart    Esc Back");
 
         if self.over {
-            self.draw_overlay(w, h, b"Game Over", Some(self.score), b"Enter Restart    Esc Back");
+            self.draw_overlay(
+                w,
+                h,
+                b"Game Over",
+                Some(self.score),
+                b"Enter Restart    Esc Back",
+            );
         }
     }
 
@@ -544,7 +548,7 @@ impl App {
             ln += 1;
         }
         let mut sb = [0u8; 12];
-        for &b in format_u32(score, &mut sb) {
+        for &b in ui::fmt_u32(score, &mut sb) {
             buf[ln] = b;
             ln += 1;
         }
@@ -557,11 +561,17 @@ impl App {
         let mh = 220;
         let mx = (w - mw) / 2;
         let my = (h - mh) / 2;
-        sys::fill_rect(mx, my, mw as u32, mh as u32, self.th.accent);
-        sys::fill_rect(mx + 3, my + 3, (mw - 6) as u32, (mh - 6) as u32, self.th.panel);
+        ui::panel(mx, my, mw, mh, self.th);
 
         let tw = title.len() as i32 * 24;
-        sys::text(mx + (mw - tw) / 2, my + 36, 3, self.th.fg, self.th.panel, title);
+        sys::text(
+            mx + (mw - tw) / 2,
+            my + 36,
+            3,
+            self.th.fg,
+            self.th.panel,
+            title,
+        );
 
         if let Some(score) = score {
             let mut buf = [0u8; 24];
@@ -571,12 +581,19 @@ impl App {
                 ln += 1;
             }
             let mut sb = [0u8; 12];
-            for &b in format_u32(score, &mut sb) {
+            for &b in ui::fmt_u32(score, &mut sb) {
                 buf[ln] = b;
                 ln += 1;
             }
             let sw = ln as i32 * 16;
-            sys::text(mx + (mw - sw) / 2, my + 100, 2, self.th.fg, self.th.panel, &buf[..ln]);
+            sys::text(
+                mx + (mw - sw) / 2,
+                my + 100,
+                2,
+                self.th.fg,
+                self.th.panel,
+                &buf[..ln],
+            );
         }
 
         let hw = hint.len() as i32 * 16;
@@ -668,7 +685,13 @@ impl App {
         );
         self.draw_score(w, self.snake_score);
 
-        sys::fill_rect(bx - 6, by - 6, (side + 12) as u32, (side + 12) as u32, self.th.accent);
+        sys::fill_rect(
+            bx - 6,
+            by - 6,
+            (side + 12) as u32,
+            (side + 12) as u32,
+            self.th.accent,
+        );
         sys::fill_rect(bx, by, side as u32, side as u32, self.th.bg);
 
         for i in 0..self.snake_len {
@@ -1011,7 +1034,7 @@ impl App {
             ln += 1;
         }
         let mut sb = [0u8; 12];
-        for &b in format_u32(left.max(0) as u32, &mut sb) {
+        for &b in ui::fmt_u32(left.max(0) as u32, &mut sb) {
             buf[ln] = b;
             ln += 1;
         }
@@ -1026,7 +1049,13 @@ impl App {
         let bx = (w - side_w) / 2;
         let by = 120;
 
-        sys::fill_rect(bx - 6, by - 6, (side_w + 12) as u32, (side_h + 12) as u32, self.th.accent);
+        sys::fill_rect(
+            bx - 6,
+            by - 6,
+            (side_w + 12) as u32,
+            (side_h + 12) as u32,
+            self.th.accent,
+        );
         sys::fill_rect(bx, by, side_w as u32, side_h as u32, self.th.bg);
 
         for r in 0..self.mine_h {
@@ -1143,9 +1172,7 @@ fn slide_line(line: &mut [u32; 10], n: usize) -> (bool, u32) {
             changed = true;
         }
     }
-    for i in 0..n {
-        line[i] = out[i];
-    }
+    line[..n].copy_from_slice(&out[..n]);
     (changed, gained)
 }
 
@@ -1167,26 +1194,7 @@ fn tile_color(v: u32) -> u32 {
 }
 
 fn tile_text(v: u32) -> u32 {
-    if v >= 128 {
-        0x10_18_20
-    } else {
-        0xF0_FF_F8
-    }
-}
-
-fn format_u32(mut v: u32, buf: &mut [u8; 12]) -> &[u8] {
-    let mut i = buf.len();
-    if v == 0 {
-        i -= 1;
-        buf[i] = b'0';
-    } else {
-        while v > 0 {
-            i -= 1;
-            buf[i] = b'0' + (v % 10) as u8;
-            v /= 10;
-        }
-    }
-    &buf[i..]
+    if v >= 128 { 0x10_18_20 } else { 0xF0_FF_F8 }
 }
 
 fn step(index: usize, len: usize, dir: i32) -> usize {
@@ -1229,25 +1237,23 @@ pub extern "C" fn _start() -> ! {
                         app.cfg_sel = 0;
                         app.draw();
                     }
-                    b'\n' => {
-                        match app.sel {
-                            0 => {
-                                app.start_snake();
-                                app.page = Page::PlaySnake;
-                                app.draw();
-                            }
-                            1 => {
-                                app.start_2048();
-                                app.page = Page::Play2048;
-                                app.draw();
-                            }
-                            _ => {
-                                app.start_mines();
-                                app.page = Page::PlayMines;
-                                app.draw();
-                            }
+                    b'\n' => match app.sel {
+                        0 => {
+                            app.start_snake();
+                            app.page = Page::PlaySnake;
+                            app.draw();
                         }
-                    }
+                        1 => {
+                            app.start_2048();
+                            app.page = Page::Play2048;
+                            app.draw();
+                        }
+                        _ => {
+                            app.start_mines();
+                            app.page = Page::PlayMines;
+                            app.draw();
+                        }
+                    },
                     _ => {}
                 },
                 Page::Config(game) => match c {

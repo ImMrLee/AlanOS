@@ -24,9 +24,22 @@ fn blink_value() -> u32 {
 
 /// 编译时嵌入的版本号，来源是 Cargo.toml
 const SHELL_HEADER: &str = concat!("AlanOS v", env!("CARGO_PKG_VERSION"), "  |  shell");
-const SETTINGS_HEADER: &str = concat!("AlanOS v", env!("CARGO_PKG_VERSION"), "  |  Settings (Under Construction)");
-const EDITOR_HEADER: &str = concat!("AlanOS v", env!("CARGO_PKG_VERSION"), "  |  Text Editor (Beta)");
-const GAMES_HEADER: &str = concat!("AlanOS v", env!("CARGO_PKG_VERSION"), "  |  Games (Beta)");
+const SETTINGS_HEADER: &str = concat!(
+    "AlanOS v",
+    env!("CARGO_PKG_VERSION"),
+    "  |  Settings (Beta)"
+);
+const EDITOR_HEADER: &str = concat!(
+    "AlanOS v",
+    env!("CARGO_PKG_VERSION"),
+    "  |  Text Editor (Beta)"
+);
+const GAMES_HEADER: &str = concat!("AlanOS v", env!("CARGO_PKG_VERSION"), "  |  Games");
+const FILES_HEADER: &str = concat!(
+    "AlanOS v",
+    env!("CARGO_PKG_VERSION"),
+    "  |  Files Manager (Beta)"
+);
 
 static mut HEADER_MODE: u32 = 0;
 
@@ -36,6 +49,7 @@ fn header_text() -> &'static str {
             1 => SETTINGS_HEADER,
             2 => EDITOR_HEADER,
             3 => GAMES_HEADER,
+            4 => FILES_HEADER,
             _ => SHELL_HEADER,
         }
     }
@@ -160,7 +174,15 @@ pub fn init() {
         (*s).blink = 0;
 
         fill((*fi).base, (*fi).stride, (*fi).width, (*fi).height, th.bg);
-        fill_rect((*fi).base, (*fi).stride, 0, 0, (*fi).width, HEADER, th.accent);
+        fill_rect(
+            (*fi).base,
+            (*fi).stride,
+            0,
+            0,
+            (*fi).width,
+            HEADER,
+            th.accent,
+        );
         draw_text(
             (*fi).base,
             (*fi).stride,
