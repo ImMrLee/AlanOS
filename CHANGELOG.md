@@ -36,6 +36,7 @@
 - FAT32 文件系统挂载到 `/disk`，`ls`/`cat` 可直接访问磁盘文件
 - FAT32 支持写入：创建文件/目录、写入、截断、删除，更新 FAT 表和 FSInfo
 - virtio-blk 增加写扇区请求（VIRTIO_BLK_T_OUT）
+- PCI MMIO BAR 映射到内核高半区别名，支持固件把 64 位 BAR 放在 512GiB 以上
 - 编辑器的 Ctrl+S、`echo >`、`touch`、`mkdir`、`rm` 可以直接操作 `/disk`
 - Files Manager 接上 VFS：目录浏览、文件大小、文本查看和滚动
 - `mm.rs` 再拆成 `mm/paging.rs`、`mm/user_space.rs`、`mm/elf.rs`

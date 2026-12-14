@@ -1,4 +1,8 @@
-//! 内核页表：恒等映射、framebuffer 缓存属性、LAPIC 区域。
+//! 内核页表：恒等映射、framebuffer 缓存属性、LAPIC 区域、PCI MMIO 别名。
+
+use core::ptr::{addr_of, addr_of_mut};
+
+use crate::frame;
 
 /// 恒等映射覆盖 0..512GiB（512 个 1GiB 的 PD）
 const PD_COUNT: usize = 512;
@@ -55,6 +59,95 @@ pub(crate) fn build_page_tables(pt: *mut u64, fb_base: u64, fb_size: usize, wc: 
             }
             a += 0x20_0000;
         }
+    }
+}
+
+// ---------------- PCI MMIO 别名 ----------------
+
+/// 内核高半区 PML4 项，用于映射恒等映射范围之外的 PCI BAR。
+const MMIO_PML4_INDEX: usize = 400;
+const MMIO_BASE: u64 = 0xFFFF_0000_0000_0000 | ((MMIO_PML4_INDEX as u64) << 39);
+const MMIO_SLOTS: usize = 8;
+const MMIO_SLOT_SIZE: u64 = 0x20_0000; // 2MiB
+
+#[derive(Clone, Copy)]
+struct MmioMap {
+    phys: u64,
+    virt: u64,
+}
+
+const EMPTY_MAP: MmioMap = MmioMap { phys: 0, virt: 0 };
+
+static mut MMIO_MAPS: [MmioMap; MMIO_SLOTS] = [EMPTY_MAP; MMIO_SLOTS];
+static mut MMIO_COUNT: usize = 0;
+static mut MMIO_PD: u64 = 0;
+
+fn zeroed_frame() -> Option<u64> {
+    let pa = frame::alloc_frame()? as u64;
+    unsafe { core::ptr::write_bytes(pa as *mut u8, 0, 4096) };
+    Some(pa)
+}
+
+/// 把一个物理 MMIO 区段映射到内核高半区别名，返回可访问的虚拟地址。
+///
+/// 固件可能把 64 位 PCI BAR 放在 512GiB 以上，恒等映射覆盖不到；
+/// 这里按 2MiB 对齐建立独立别名，内核和所有用户地址空间都能访问。
+pub(crate) fn map_mmio(phys: u64) -> Option<u64> {
+    let region = phys & !(MMIO_SLOT_SIZE - 1);
+    unsafe {
+        let count = core::ptr::read(addr_of!(MMIO_COUNT));
+        let maps = addr_of!(MMIO_MAPS) as *const MmioMap;
+        for i in 0..count {
+            let map = core::ptr::read(maps.add(i));
+            if map.phys == region {
+                return Some(map.virt + (phys - region));
+            }
+        }
+        if count >= MMIO_SLOTS {
+            return None;
+        }
+
+        let pml4 = super::user_space::kernel_pml4();
+        if pml4 == 0 {
+            return None;
+        }
+        let pml4 = pml4 as *mut u64;
+        let idx4 = ((MMIO_BASE >> 39) & 0x1FF) as usize;
+        let idx3 = ((MMIO_BASE >> 30) & 0x1FF) as usize;
+
+        if core::ptr::read(pml4.add(idx4)) == 0 {
+            let pdpt = zeroed_frame()?;
+            let pd = zeroed_frame()?;
+            *pml4.add(idx4) = pdpt | 0x3;
+            *(pdpt as *mut u64).add(idx3) = pd | 0x3;
+            core::ptr::write(addr_of_mut!(MMIO_PD), pd);
+        }
+
+        let pd = core::ptr::read(addr_of!(MMIO_PD)) as *mut u64;
+        if pd.is_null() {
+            return None;
+        }
+
+        let virt = MMIO_BASE + count as u64 * MMIO_SLOT_SIZE;
+        let idx2 = ((virt >> 21) & 0x1FF) as usize;
+        if core::ptr::read(pd.add(idx2)) != 0 {
+            return None;
+        }
+
+        let pt = zeroed_frame()?;
+        *pd.add(idx2) = pt | 0x3;
+        let pt = pt as *mut u64;
+        for i in 0..512usize {
+            // P | W | PWT | PCD：强不可缓存
+            *pt.add(i) = (region + i as u64 * 4096) | 0x1B;
+        }
+
+        core::ptr::write(
+            (addr_of_mut!(MMIO_MAPS) as *mut MmioMap).add(count),
+            MmioMap { phys: region, virt },
+        );
+        core::ptr::write(addr_of_mut!(MMIO_COUNT), count + 1);
+        Some(virt + (phys - region))
     }
 }
 

@@ -51,6 +51,10 @@ fn alloc_zeroed_page() -> Option<u64> {
     Some(pa)
 }
 
+pub(super) fn kernel_pml4() -> u64 {
+    unsafe { core::ptr::read(core::ptr::addr_of!(KERNEL_PML4)) }
+}
+
 /// 新建一个进程地址空间：复制内核 PML4，再建立私有的用户 PDPT/PD/PT
 pub(crate) fn new_user_space() -> Option<UserSpace> {
     unsafe {

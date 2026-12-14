@@ -148,9 +148,16 @@ pub(crate) fn probe() -> Option<VirtioBlk> {
     let notify_cap = find_cap(dev.addr, CAP_NOTIFY)?;
     let device_cap = find_cap(dev.addr, CAP_DEVICE)?;
 
-    let common = pci::bar(dev.addr, common_cap.bar)? + common_cap.offset as u64;
-    let notify = pci::bar(dev.addr, notify_cap.bar)? + notify_cap.offset as u64;
-    let device = pci::bar(dev.addr, device_cap.bar)? + device_cap.offset as u64;
+    let common_phys = pci::bar(dev.addr, common_cap.bar)? + common_cap.offset as u64;
+    let notify_phys = pci::bar(dev.addr, notify_cap.bar)? + notify_cap.offset as u64;
+    let device_phys = pci::bar(dev.addr, device_cap.bar)? + device_cap.offset as u64;
+
+    if common_phys >= (1u64 << 39) {
+        debug_puts("virtio-blk: MMIO above 512GiB, using alias\r\n");
+    }
+    let common = crate::mm::map_mmio(common_phys)?;
+    let notify = crate::mm::map_mmio(notify_phys)?;
+    let device = crate::mm::map_mmio(device_phys)?;
 
     unsafe {
         // 复位，进入 ACK -> DRIVER
